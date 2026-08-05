@@ -8043,6 +8043,20 @@ struct server {
      * (also keeps template-header-only overlap from triggering reuse). */
     bool warm_fork_partial;
     int  warm_partial_min;
+    /* Tools chat-template header floor: a partial admit must extend PAST this
+     * request's rendered tools block (the append_tools_prompt_text trailer in
+     * prompt_text), else the overlap is only the template header shared by
+     * every tools request and P1 would truncate an unrelated bank.  Not
+     * client-specific.  Whenever the trailer is present the dynamic header
+     * floor is enforced; the env knobs only tune what sits on top of it:
+     *   warm_tools_header_byte_floor: extra byte margin past the trailer
+     *     (default 256; 0 = no margin, byte-LCP <= header still rejected).
+     *   warm_tools_header_floor: token-cut backup (default 300; 0 disables
+     *     the backup only).
+     * A tools request whose trailer is absent fails CLOSED: the boundary is
+     * unknown, so the partial is refused rather than guessed at. */
+    int  warm_tools_header_floor;       /* token backup; 0 disables the backup */
+    int  warm_tools_header_byte_floor;  /* margin past the trailer; 0 = none */
     /* v0.5.1 inc3a: extend the P1 partial path to the DISK tier -- a
      * cross-boot record that diverges mid-prompt (e.g. a length-truncated
      * turn whose next-turn re-render closes the turn) can never
@@ -12402,6 +12416,49 @@ static bool cont_disk_restore_claim_bank(server *s, int rb, uint32_t rec_tokens)
  * match, direct the cold admit to a victim bank (warm_victim_pick): the
  * engine's default is the LOWEST free bank, which would constantly reset
  * the most-recently-retired (most valuable) state. */
+
+/* Bytes of BOS [+ think-max] + append_tools_prompt_text(...) for this prompt:
+ * the region every tools request shares regardless of conversation.  Ends at
+ * the template trailer, so the client's own system content is NOT counted.
+ * 0 = the trailer is not present. */
+static size_t tools_template_prefix_bytes(const char *prompt_text) {
+    if (!prompt_text || !prompt_text[0]) return 0;
+    static const char mark[] = "Use the exact parameter names from the schemas.";
+    const char *p = strstr(prompt_text, mark);
+    if (!p) return 0;
+    return (size_t)(p - prompt_text) + (sizeof(mark) - 1u);
+}
+
+/* Passed as `cut` when the byte prefilter runs before any token cut exists. */
+#define WARM_TOOLS_HEADER_CUT_UNKNOWN 999999
+
+/* True when a partial candidate reaches deeper than this request's tools
+ * chat-template prefix.  Header-only overlap is the failure mode: two unrelated
+ * tools conversations share the whole schema block, so the token cut clears
+ * warm_partial_min on template bytes alone and P1 truncates a bank that has
+ * nothing to do with the request.  Non-tools requests are unaffected; a tools
+ * request with no trailer fails closed.  Full-prefix (exact) admits never
+ * consult this -- they are self-validating. */
+static bool warm_partial_clears_tools_header(const server *s, const request *r,
+                                             int cut, size_t byte_lcp) {
+    if (!r || !r->has_tools) return true;
+
+    const size_t hdr = tools_template_prefix_bytes(r->prompt_text);
+    if (hdr == 0) return false;         /* unknown boundary: refuse, not guess */
+
+    int margin = s ? s->warm_tools_header_byte_floor : 0;
+    if (margin < 0) margin = 0;
+    if (byte_lcp > 0 && byte_lcp <= hdr + (size_t)margin) return false;
+
+    /* Token backup, only when configured: a cut this shallow past a schema
+     * block that large is template overlap however the bytes landed. */
+    if (s && s->warm_tools_header_floor > 0 &&
+        cut < WARM_TOOLS_HEADER_CUT_UNKNOWN &&
+        cut <= s->warm_tools_header_floor)
+        return false;
+    return true;
+}
+
 static void cont_warm_pick(server *s, cont_sched *cs, job *j, ds4_cont_request *req) {
     if (!s->warm || !s->batch_ctx) return;
     bool occ[DS4_COALESCE_HARD_MAX] = {false};
@@ -12459,7 +12516,8 @@ static void cont_warm_pick(server *s, cont_sched *cs, job *j, ds4_cont_request *
             int cut2 = 0;
             if (ptok2)
                 while (cut2 < pcap2 && ptok2[cut2] == j->req.prompt.v[cut2]) cut2++;
-            if (cut2 > hl_full && cut2 >= s->warm_partial_min) {
+            if (cut2 > hl_full && cut2 >= s->warm_partial_min &&
+                warm_partial_clears_tools_header(s, &j->req, cut2, plcp_max)) {
                 full_deferred = true;
                 server_log(DS4_LOG_GENERATION,
                            "ds4-server: warm pick prefers partial trunk (full match %d tok < partial cut %d tok)",
@@ -12694,15 +12752,31 @@ full_commit:
             }
         }
         /* Byte prefilter: a cut of warm_partial_min tokens spans at least that
-         * many bytes, so a shorter byte-LCP can never reach the token floor. */
-        if (pb >= 0 && plcp >= (size_t)s->warm_partial_min) {
+         * many bytes, so a shorter byte-LCP can never reach the token floor.
+         * The tools header floor rejects template-only overlap here, before
+         * paying for the token cut. */
+        if (pb >= 0 && plcp >= (size_t)s->warm_partial_min &&
+            !warm_partial_clears_tools_header(s, &j->req,
+                                              WARM_TOOLS_HEADER_CUT_UNKNOWN,
+                                              plcp)) {
+            server_log(DS4_LOG_GENERATION,
+                       "ds4-server: p1-skip tools-header-only byte_lcp=%zu tools_hdr=%zu margin=%d bank=%d",
+                       plcp, tools_template_prefix_bytes(j->req.prompt_text),
+                       s->warm_tools_header_byte_floor, pb);
+        } else if (pb >= 0 && plcp >= (size_t)s->warm_partial_min) {
             const int *htok = NULL;
             const int hl = ds4_batch_ctx_bank_committed(s->batch_ctx, pb, &htok);
             const int pcap = j->req.prompt.len - 1 < hl ? j->req.prompt.len - 1 : hl;
             int cut = 0;
             if (htok)
                 while (cut < pcap && htok[cut] == j->req.prompt.v[cut]) cut++;
-            if (cut >= s->warm_partial_min) {
+            if (cut >= s->warm_partial_min &&
+                !warm_partial_clears_tools_header(s, &j->req, cut, plcp)) {
+                server_log(DS4_LOG_GENERATION,
+                           "ds4-server: p1-skip tools-header-only cut=%d byte_lcp=%zu tools_hdr=%zu floor_t=%d bank=%d",
+                           cut, plcp, tools_template_prefix_bytes(j->req.prompt_text),
+                           s->warm_tools_header_floor, pb);
+            } else if (cut >= s->warm_partial_min) {
                 req->n_cached  = cut;                /* engine aligns + validates */
                 req->fork_bank = pb + 1;
                 s->warm[pb].last_use = ++s->warm_clock;
@@ -15157,6 +15231,18 @@ int main(int argc, char **argv) {
                         s.warm_fork_partial = !(pe && pe[0] == '0' && pe[1] == '\0');
                         const char *pm = getenv("DS4_SERVER_FORK_PARTIAL_MIN");
                         s.warm_partial_min = (pm && pm[0]) ? atoi(pm) : 192;
+                        /* Tools template header floor: the dynamic trailer is
+                         * always enforced when present, so these knobs only
+                         * tune the margin on top of it (0 = no margin) and the
+                         * token-cut backup (0 = backup off). */
+                        const char *thf = getenv("DS4_SERVER_TOOLS_HEADER_FLOOR");
+                        s.warm_tools_header_floor = (thf && thf[0]) ? atoi(thf) : 300;
+                        if (s.warm_tools_header_floor < 0)
+                            s.warm_tools_header_floor = 0;
+                        const char *thb = getenv("DS4_SERVER_TOOLS_HEADER_BYTE_FLOOR");
+                        s.warm_tools_header_byte_floor = (thb && thb[0]) ? atoi(thb) : 256;
+                        if (s.warm_tools_header_byte_floor < 0)
+                            s.warm_tools_header_byte_floor = 0;
                         /* v0.2 ws4: deep-record pin threshold for cold-admit
                          * eviction / fork-by-copy OOM (tokens; 0 disables).
                          * Default 65536 ~ the depth where re-prefill cost
@@ -15182,10 +15268,13 @@ int main(int argc, char **argv) {
                         s.warm_checkpoint = !(bc && bc[0] == '0' && bc[1] == '\0');
                     }
                     server_log(DS4_LOG_DEFAULT,
-                               "ds4-server: persistent batch ctx ready (max_seq=%d max_tokens=%d ctx=%d raw_ring=%d seq_cap=%d pin_min=%d disk_persist_min=%d)%s",
+                               "ds4-server: persistent batch ctx ready (max_seq=%d max_tokens=%d ctx=%d raw_ring=%d seq_cap=%d partial_min=%d tools_hdr_floor=%d/%dB pin_min=%d disk_persist_min=%d)%s",
                                got_seq, cmaxtok, ds4_session_ctx(s.session),
                                ds4_batch_ctx_raw_cap(s.batch_ctx),
                                ds4_batch_ctx_seq_cap(s.batch_ctx),
+                               s.warm_partial_min,
+                               s.warm_tools_header_floor,
+                               s.warm_tools_header_byte_floor,
                                s.warm_pin_min, s.disk_persist_min,
                                got_seq < cmax ? " [reduced from requested to fit memory]" : "");
                     made = true;
@@ -19674,6 +19763,86 @@ static void test_version_newer_comparisons(void) {
     TEST_ASSERT(version_newer("v0.5.3", "v0.5.2-14-gabc123"));
 }
 
+/* P0-6: the tools template header floor.  A tools prompt's schema block is
+ * identical across unrelated conversations, so a partial candidate whose
+ * overlap stops inside it must be refused. */
+static const char test_tools_trailer[] =
+    "Use the exact parameter names from the schemas.";
+static const char test_tools_prompt[] =
+    "bos Use the exact parameter names from the schemas. system";
+
+static void test_tools_template_prefix_bytes_ends_at_schema_trailer(void) {
+    const char *prompt =
+        "bos tools schemas Use the exact parameter names from the schemas. client";
+    const char *trailer = strstr(prompt, test_tools_trailer);
+    TEST_ASSERT(trailer != NULL);
+    TEST_ASSERT(tools_template_prefix_bytes(prompt) ==
+                (size_t)(trailer - prompt) + strlen(test_tools_trailer));
+    TEST_ASSERT(tools_template_prefix_bytes("no tools trailer") == 0);
+    TEST_ASSERT(tools_template_prefix_bytes(NULL) == 0);
+}
+
+static void test_warm_partial_tools_header_floors(void) {
+    server s = {0};
+    request r = {0};
+    r.has_tools = true;
+    r.prompt_text = (char *)test_tools_prompt;
+    s.warm_tools_header_floor = 300;
+    s.warm_tools_header_byte_floor = 256;
+    const size_t hdr = tools_template_prefix_bytes(r.prompt_text);
+    TEST_ASSERT(hdr > 0);
+
+    /* Byte-LCP inside header + margin: rejected however deep the token cut. */
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r,
+                    WARM_TOOLS_HEADER_CUT_UNKNOWN, hdr + 256));
+    /* Past the margin but a shallow cut: the token backup rejects it. */
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r, 300, hdr + 257));
+    /* Past both floors: admitted. */
+    TEST_ASSERT(warm_partial_clears_tools_header(&s, &r, 301, hdr + 257));
+}
+
+static void test_warm_partial_tools_header_non_tools_noop(void) {
+    server s = {0};
+    request r = {0};
+    r.has_tools = false;
+    s.warm_tools_header_floor = 300;
+    s.warm_tools_header_byte_floor = 256;
+    TEST_ASSERT(warm_partial_clears_tools_header(&s, &r, 1, 1));
+}
+
+static void test_warm_partial_tools_header_zero_margin_keeps_hdr_floor(void) {
+    /* The knobs at 0 disable the margin and the token backup only -- the
+     * dynamic header floor itself still rejects overlap at or inside it. */
+    server s = {0};
+    request r = {0};
+    r.has_tools = true;
+    r.prompt_text = (char *)test_tools_prompt;
+    const size_t hdr = tools_template_prefix_bytes(r.prompt_text);
+    TEST_ASSERT(hdr > 0);
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r,
+                    WARM_TOOLS_HEADER_CUT_UNKNOWN, hdr));
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r,
+                    WARM_TOOLS_HEADER_CUT_UNKNOWN, hdr - 1));
+    TEST_ASSERT(warm_partial_clears_tools_header(&s, &r,
+                    WARM_TOOLS_HEADER_CUT_UNKNOWN, hdr + 1));
+}
+
+static void test_warm_partial_tools_header_missing_marker_fail_closed(void) {
+    /* A large schema block with no trailer must not fail OPEN: the boundary is
+     * unknown, so the partial is refused rather than guessed at. */
+    server s = {0};
+    request r = {0};
+    r.has_tools = true;
+    r.prompt_text = (char *)"bos <huge tools schemas without trailer> system";
+    s.warm_tools_header_floor = 300;
+    s.warm_tools_header_byte_floor = 256;
+    TEST_ASSERT(tools_template_prefix_bytes(r.prompt_text) == 0);
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r, 5000, 4096));
+    s.warm_tools_header_floor = 0;
+    s.warm_tools_header_byte_floor = 0;
+    TEST_ASSERT(!warm_partial_clears_tools_header(&s, &r, 1, 1));
+}
+
 /* P0-2: the disk-restore overwrite gate.  A victim carrying persistable depth
  * may only be overwritten once its persist SUCCEEDED; a victim with nothing to
  * persist is always fair game. */
@@ -19851,6 +20020,11 @@ static void test_zero_hit_ttl_env_parsing(void) {
 
 static void ds4_server_unit_tests_run(void) {
     test_version_newer_comparisons();
+    test_tools_template_prefix_bytes_ends_at_schema_trailer();
+    test_warm_partial_tools_header_floors();
+    test_warm_partial_tools_header_non_tools_noop();
+    test_warm_partial_tools_header_zero_margin_keeps_hdr_floor();
+    test_warm_partial_tools_header_missing_marker_fail_closed();
     test_disk_restore_persist_before_overwrite_gate();
     test_disk_restore_deep_victim_not_pin_blocked();
     test_disk_restore_identity_pin_resolve();
