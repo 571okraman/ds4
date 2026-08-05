@@ -1346,10 +1346,69 @@ static float *cuda_q8_f32_ptr(
     return dev;
 }
 
+/* Sticky CUDA poison: an illegal-address class error leaves the device context
+ * unusable until the process restarts, so every later CUDA call fails with the
+ * same status.  Without a latch the log fills with hundreds of identical
+ * fallback/alloc failures and the FIRST fault -- the only one that names the
+ * real call site -- scrolls away.  Log the first richly, then rate-limit the
+ * sticky repeats.  This is observation only: nothing here heals the device or
+ * refuses work; callers decide policy. */
+static int      g_cuda_poisoned = 0;
+static unsigned g_cuda_poison_suppressed = 0;
+static char     g_cuda_poison_what[96] = {0};
+static char     g_cuda_poison_err[96] = {0};
+
+static int cuda_error_is_sticky(cudaError_t err) {
+    switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorInvalidDevicePointer:
+    case cudaErrorLaunchFailure:
+    case cudaErrorAssert:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int cuda_ok(cudaError_t err, const char *what) {
     if (err == cudaSuccess) return 1;
-    fprintf(stderr, "ds4: CUDA %s failed: %s\n", what, cudaGetErrorString(err));
+    const char *estr = cudaGetErrorString(err);
+    if (!estr) estr = "?";
+    if (cuda_error_is_sticky(err)) {
+        if (!g_cuda_poisoned) {
+            g_cuda_poisoned = 1;
+            snprintf(g_cuda_poison_what, sizeof(g_cuda_poison_what), "%s",
+                     what ? what : "?");
+            snprintf(g_cuda_poison_err, sizeof(g_cuda_poison_err), "%s", estr);
+            fprintf(stderr, "ds4: cuda-poison FIRST what=%s err=%s\n",
+                    g_cuda_poison_what, g_cuda_poison_err);
+        } else {
+            g_cuda_poison_suppressed++;
+            /* A few early sticky lines, then occasional heartbeats. */
+            if (g_cuda_poison_suppressed <= 3u ||
+                (g_cuda_poison_suppressed % 50u) == 0u)
+                fprintf(stderr,
+                        "ds4: cuda-poison sticky n=%u what=%s err=%s (first what=%s)\n",
+                        g_cuda_poison_suppressed, what ? what : "?", estr,
+                        g_cuda_poison_what[0] ? g_cuda_poison_what : "?");
+        }
+        return 0;
+    }
+    fprintf(stderr, "ds4: CUDA %s failed: %s\n", what ? what : "?", estr);
     return 0;
+}
+
+extern "C" int ds4_gpu_device_poisoned(void) { return g_cuda_poisoned; }
+extern "C" const char *ds4_gpu_poison_first_what(void) {
+    return g_cuda_poison_what[0] ? g_cuda_poison_what : "";
+}
+extern "C" const char *ds4_gpu_poison_first_err(void) {
+    return g_cuda_poison_err[0] ? g_cuda_poison_err : "";
+}
+extern "C" unsigned ds4_gpu_poison_suppressed(void) {
+    return g_cuda_poison_suppressed;
 }
 
 /* --------------------------------------------------------------------

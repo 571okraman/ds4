@@ -36276,8 +36276,11 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
              * added -- end_commands already synchronized) so an intermittent illegal
              * access names its step phase instead of dying generic. */
             if (!ok) {
-                fprintf(stderr, "ds4: cont-mtp step %u FAIL @verify (K2=%u live=%u)\n",
-                        steps, K2, n_live);
+                fprintf(stderr, "ds4: cont-mtp step %u FAIL @verify (K2=%u live=%u poison=%d)",
+                        steps, K2, n_live, ds4_gpu_device_poisoned());
+                for (uint32_t _b = 0; _b < MS; _b++) if (live[_b])
+                    fprintf(stderr, " b%u:pos=%u", _b, posv[_b]);
+                fprintf(stderr, "\n");
                 break;
             }
             steps++; mtp_acc_steps++;
@@ -36564,8 +36567,8 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                                                    ctx->rollback_verify, &ctx->rollback_verify_fails);
                 if (dspark_prof && dspark_now) dspark_t_rollback_s += now_sec() - rb_t0;
                 if (!ok) {
-                    fprintf(stderr, "ds4: cont-mtp step %u FAIL @rollback (live=%u)\n",
-                            steps, n_live);
+                    fprintf(stderr, "ds4: cont-mtp step %u FAIL @rollback (live=%u poison=%d)\n",
+                            steps, n_live, ds4_gpu_device_poisoned());
                     break;
                 }
             }
@@ -36602,8 +36605,8 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 if (dspark_prof && dspark_now) dspark_t_commit_s += now_sec() - commit_t0;
             }
             if (!ok) {
-                fprintf(stderr, "ds4: cont-mtp step %u FAIL @commit (C2=%u no_defer=%d)\n",
-                        steps, C2, (int)no_defer);
+                fprintf(stderr, "ds4: cont-mtp step %u FAIL @commit (C2=%u no_defer=%d poison=%d)\n",
+                        steps, C2, (int)no_defer, ds4_gpu_device_poisoned());
                 break;
             }
             /* 5. DRAFT the next chain for each still-live bank (off its last committed row). */
@@ -36805,10 +36808,15 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 for (uint32_t b = 0; b < MS; b++) ndr[b] = 0u;
                 ok = true;
                 fprintf(stderr,
-                        "ds4: drafter forward FAILED at cont step %u (batch=%d live=%u) -- "
+                        "ds4: drafter forward FAILED at cont step %u (batch=%d live=%u poison=%d) -- "
                         "speculative decode DISABLED for this process; decode continues "
                         "plain and lossless\n",
-                        steps, (int)mtp_batch_draft, n_live);
+                        steps, (int)mtp_batch_draft, n_live,
+                        ds4_gpu_device_poisoned());
+                if (ds4_gpu_device_poisoned())
+                    fprintf(stderr, "ds4: cont-mtp draft first=%s/%s\n",
+                            ds4_gpu_poison_first_what(),
+                            ds4_gpu_poison_first_err());
             }
             /* D4.5g controller update: attribute this step's wall to the effective
              * mode's window; on window completion, RUN -> arm a probe of the other
@@ -37074,6 +37082,18 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
     free(qn_yewma); free(qn_debt); free(qn_spec_steps); free(qn_quenched);
     free(ad_mode); free(ad_probe); free(ad_logn); free(ad_tok); free(ad_wall); free(ad_ms_cur);
     free(dspark_tb);
+    /* Attribute a failed batch to the FIRST sticky device fault when there is
+     * one: without this the caller reports a generic error and the operator
+     * cannot tell a poisoned device from a logic failure. */
+    if (!ok && err && errlen && !err[0]) {
+        if (ds4_gpu_device_poisoned())
+            CG_ERR("cuda-poison (%s: %s; sticky=%u)",
+                   ds4_gpu_poison_first_what(),
+                   ds4_gpu_poison_first_err(),
+                   ds4_gpu_poison_suppressed());
+        else
+            CG_ERR("engine-error");
+    }
     return ok ? 0 : 1;
 #undef CG_ERR
 }
