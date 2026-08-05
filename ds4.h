@@ -354,7 +354,20 @@ typedef struct {
      * source ring that no longer covers the replay's attention window)
      * degrade to cold like any other validation failure. */
     int        fork_bank;   /* source bank id + 1; 0 = no fork                */
+    /* B-gate: OUT (optional).  When a large-suffix admit is blocked from
+     * interleaving with live work, the engine writes the verdict here BEFORE
+     * calling on_done(..., NULL, 0, 0), so the caller can tell that shape
+     * apart from an ordinary oversize reject (which routes to the serial
+     * fallback).  DS4_CONT_GATE_*. */
+    int       *gate_result;
 } ds4_cont_request;
+
+/* B-gate verdicts written to ds4_cont_request.gate_result. */
+enum {
+    DS4_CONT_GATE_NONE   = 0,
+    DS4_CONT_GATE_REFUSE = 1,   /* caller should answer 503                  */
+    DS4_CONT_GATE_DEFER  = 2    /* caller should requeue and wait to drain   */
+};
 /* A2a: a bank's committed token history (engine-authoritative bookkeeping for
  * warm start).  *toks points at ctx-owned storage, valid until the next admit
  * or reset that touches the bank; returns the committed length, 0 when the

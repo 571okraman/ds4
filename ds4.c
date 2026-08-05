@@ -35726,6 +35726,75 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 const uint32_t P = partial ? cutC
                                  : (fork || warm) ? (uint32_t)req.n_cached : 0u;
                 const uint32_t S = L - P;
+                /* B-gate: a large suffix must not begin installing while any
+                 * other bank is decoding or mid-prefill.  Interleaving a
+                 * multi-ten-thousand-token prefill with live decode is what the
+                 * field failures were made of; the suffix is what matters, so
+                 * this covers cold, warm, fork and disk-restore admits alike
+                 * (no pos_base == 0 requirement).  Off unless
+                 * DS4_SERVER_COLD_NO_INTERLEAVE=1; _SHADOW=1 measures without
+                 * blocking.  Default action queues (defer + requeue); ACTION
+                 * refuse answers 503 instead.  The wait timeout is enforced by
+                 * the server on requeue, not here. */
+                {
+                    static int b_gate_once = 0, b_gate_on = 0, b_gate_shadow = 0,
+                               b_gate_refuse = 0, b_gate_wait_ms = 120000;
+                    static uint32_t b_gate_ser_min = 16384u;
+                    if (!b_gate_once) {
+                        const char *e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE");
+                        b_gate_on = (e && e[0] == '1' && e[1] == '\0');
+                        e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_SHADOW");
+                        b_gate_shadow = (e && e[0] == '1' && e[1] == '\0');
+                        e = getenv("DS4_SERVER_COLD_SER_MIN");
+                        if (e && e[0]) {
+                            const int v = atoi(e);
+                            if (v > 0) b_gate_ser_min = (uint32_t)v;
+                        }
+                        e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_ACTION");
+                        b_gate_refuse = (e && strncmp(e, "refuse", 6) == 0);
+                        e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_WAIT_MS");
+                        if (e && e[0]) {
+                            const int v = atoi(e);
+                            if (v >= 0) b_gate_wait_ms = v;
+                        }
+                        b_gate_once = 1;
+                    }
+                    if (b_gate_on || b_gate_shadow) {
+                        uint32_t n_busy = 0u, peers = 0u;
+                        for (uint32_t i = 0; i < MS; i++) {
+                            if (live[i] || pflen[i]) {
+                                n_busy++;
+                                peers |= (1u << i);
+                            }
+                        }
+                        if (S >= b_gate_ser_min && n_busy >= 1u) {
+                            const char *action = b_gate_shadow ? "shadow"
+                                               : (b_gate_refuse ? "refuse" : "queue");
+                            fprintf(stderr,
+                                    "ds4: cold_no_interleave hit bank=%u S=%u n_live=%u "
+                                    "peers=0x%x pos_base=%u action=%s wait_ms=%d result=%s\n",
+                                    b, S, n_busy, peers, P, action, b_gate_wait_ms,
+                                    b_gate_shadow ? "proceed"
+                                    : (b_gate_refuse ? "refuse" : "defer"));
+                            if (!b_gate_shadow) {
+                                if (req.gate_result)
+                                    *req.gate_result = b_gate_refuse
+                                        ? DS4_CONT_GATE_REFUSE
+                                        : DS4_CONT_GATE_DEFER;
+                                on_done(ud, req.user, NULL, 0, 0);
+                                /* Stop admitting this pass so a deferred head
+                                 * cannot busy-spin; fall through to decode and
+                                 * to draining the other prefills. */
+                                admit_drained = true;
+                                break;
+                            }
+                        } else if (b_gate_shadow && S >= b_gate_ser_min) {
+                            fprintf(stderr,
+                                    "ds4: cold_no_interleave pass bank=%u S=%u n_live=%u reason=no_live\n",
+                                    b, S, n_busy);
+                        }
+                    }
+                }
                 if (partial) {
                     /* P1: prefix-cut clone (or in-place truncate when src==b),
                      * frontier = the aligned replay base; the suffix prefill
@@ -35896,6 +35965,30 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 }
                 uint32_t n_live_now = 0;
                 for (uint32_t i = 0; i < MS; i++) if (live[i]) n_live_now++;
+                /* B-gate backup: hold a large pending prefill quantum while
+                 * anyone is live-decoding.  The admit gate above is primary;
+                 * this catches races and the shadow -> enforce transition, where
+                 * a large prefill was already queued.  FCFS order is preserved
+                 * (the head stays at the head) and decode runs first. */
+                {
+                    static int b_adv_once = 0, b_adv_on = 0;
+                    static uint32_t b_adv_min = 16384u;
+                    if (!b_adv_once) {
+                        const char *e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE");
+                        b_adv_on = (e && e[0] == '1' && e[1] == '\0');
+                        e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_SHADOW");
+                        if (e && e[0] == '1' && e[1] == '\0')
+                            b_adv_on = 0;         /* shadow measures, never blocks */
+                        e = getenv("DS4_SERVER_COLD_SER_MIN");
+                        if (e && e[0]) {
+                            const int v = atoi(e);
+                            if (v > 0) b_adv_min = (uint32_t)v;
+                        }
+                        b_adv_once = 1;
+                    }
+                    if (b_adv_on && pflen[b] >= b_adv_min && n_live_now >= 1u)
+                        break;                    /* decode first, retry next step */
+                }
                 uint32_t n = pflen[b] - pfoff[b];
                 bool final = true;
                 /* v0.5.4: pre-chunk emit-counter snapshot.  A chunk build

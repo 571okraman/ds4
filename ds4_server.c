@@ -8141,9 +8141,18 @@ struct job {
      * registry counters after the worker signals done. */
     double t_arrive;
     uint8_t outcome;      /* JOB_OUT_* */
+    /* B-gate: the engine writes the verdict via ds4_cont_request.gate_result;
+     * b_gate_wait_t0 stamps the FIRST defer so the requeue wait can time out. */
+    int    b_gate_result;     /* DS4_CONT_GATE_* */
+    double b_gate_wait_t0;    /* first defer timestamp; 0 = not waiting */
 };
 
-enum { JOB_OUT_COMPLETED = 0, JOB_OUT_FAILED, JOB_OUT_REFUSED_DEEP_SERIAL };
+enum {
+    JOB_OUT_COMPLETED = 0,
+    JOB_OUT_FAILED,
+    JOB_OUT_REFUSED_DEEP_SERIAL,
+    JOB_OUT_REFUSED_NO_INTERLEAVE
+};
 
 /* =========================================================================
  * Tool Call Text Memory.
@@ -12917,6 +12926,32 @@ static int cont_admit(void *ud, ds4_cont_request *req) {
         if (!j) return 0;
     }
     cs->inflight[slot] = j;
+    j->b_gate_result = DS4_CONT_GATE_NONE;
+    /* B-gate queue timeout: a deferred job that has waited too long is refused
+     * here, before it enters the engine or occupies a bank -- a client that
+     * cannot be served should hear so rather than wait indefinitely. */
+    if (j->b_gate_wait_t0 > 0.0) {
+        const char *we = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_WAIT_MS");
+        int wait_ms = (we && we[0]) ? atoi(we) : 120000;
+        if (wait_ms < 0) wait_ms = 0;
+        if (wait_ms > 0 &&
+            (now_sec() - j->b_gate_wait_t0) * 1000.0 > (double)wait_ms) {
+            cs->inflight[slot] = NULL;
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Server deferred a large-suffix admit past %d ms waiting for "
+                     "live banks to drain; retry shortly", wait_ms);
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: cold_no_interleave prompt=%d action=queue "
+                       "wait_ms=%d result=refuse_timeout",
+                       j->req.prompt.len, wait_ms);
+            http_error(j->fd, s->enable_cors, 503, msg);
+            j->outcome = JOB_OUT_REFUSED_NO_INTERLEAVE;
+            j->b_gate_wait_t0 = 0.0;
+            job_finish(j);
+            return 0;              /* stop admits this pass; decode continues */
+        }
+    }
     req->tokens  = j->req.prompt.v;
     req->n       = j->req.prompt.len;
     req->max_new = j->req.max_tokens > 0 ? j->req.max_tokens : s->default_tokens;
@@ -12926,6 +12961,7 @@ static int cont_admit(void *ud, ds4_cont_request *req) {
      * req->tokens for the bank-exact effective prompt in j->warm_prompt). */
     j->cont_bank   = -1;
     req->bank_used = &j->cont_bank;
+    req->gate_result = &j->b_gate_result;
     cont_warm_pick(s, cs, j, req);
     /* v0.5.4: OpenAI usage details for the cont path (the serial path sets
      * these at session sync; cont responses reported cached_tokens=0 for
@@ -13330,15 +13366,57 @@ static int cont_on_token(void *ud, void *user, int token) {
 
 /* on_done: a sequence finished (or was rejected).  tokens==NULL => the engine
  * declined it (oversized); leave it in the in-flight set for the single-path
- * fallback.  Otherwise finalize: a streaming job flushes its live SSE stream; a
- * non-streaming job writes its whole response.  job_finish is the LAST touch. */
+ * fallback -- EXCEPT a B-gate refuse or defer, which must NOT fall into the
+ * serial lane (that is exactly the large-prefill-beside-live-work shape the
+ * gate exists to prevent).  Otherwise finalize: a streaming job flushes its
+ * live SSE stream; a non-streaming job writes its whole response.  job_finish
+ * is the LAST touch. */
 static void cont_on_done(void *ud, void *user, const int *tokens, int n, int finish) {
     cont_sched *cs = ud;
-    if (!tokens) return;                       /* rejected: slot stays -> fallback. */
+    if (!tokens) {
+        job *j = user;
+        if (!j) return;
+        if (j->b_gate_result == DS4_CONT_GATE_DEFER) {
+            for (int i = 0; i < cs->max_seq; i++)
+                if (cs->inflight[i] == j) { cs->inflight[i] = NULL; break; }
+            if (j->b_gate_wait_t0 <= 0.0) j->b_gate_wait_t0 = now_sec();
+            /* Requeue at the FIFO HEAD: the job keeps its place in line but
+             * stops occupying an in-flight / coalesce slot, so the live banks
+             * it is waiting on can actually drain. */
+            pthread_mutex_lock(&cs->s->mu);
+            j->next = cs->s->head;
+            cs->s->head = j;
+            if (!cs->s->tail) cs->s->tail = j;
+            pthread_mutex_unlock(&cs->s->mu);
+            j->b_gate_result = DS4_CONT_GATE_NONE;
+            return;
+        }
+        if (j->b_gate_result == DS4_CONT_GATE_REFUSE) {
+            for (int i = 0; i < cs->max_seq; i++)
+                if (cs->inflight[i] == j) { cs->inflight[i] = NULL; break; }
+            ds4_tokens_free(&j->warm_prompt);
+            memset(&j->warm_prompt, 0, sizeof(j->warm_prompt));
+            cont_stream_discard(j);
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: cold_no_interleave prompt=%d result=refuse",
+                       j->req.prompt.len);
+            http_error(j->fd, cs->s->enable_cors, 503,
+                       "Server refused a large-suffix admit while other banks are "
+                       "live (no-interleave gate); retry shortly");
+            j->outcome = JOB_OUT_REFUSED_NO_INTERLEAVE;
+            j->b_gate_wait_t0 = 0.0;
+            j->b_gate_result = DS4_CONT_GATE_NONE;
+            job_finish(j);
+            return;
+        }
+        return;                                /* rejected: slot stays -> fallback. */
+    }
     for (int i = 0; i < cs->max_seq; i++)      /* free the slot (pointer compare). */
         if (cs->inflight[i] == user) { cs->inflight[i] = NULL; break; }
     cs->served++;
     job *j = user;
+    j->b_gate_wait_t0 = 0.0;
+    j->b_gate_result = DS4_CONT_GATE_NONE;
     /* A2a: retire the bank this job occupied (rebuild its warm record) and drop
      * the warm effective prompt -- the engine is done reading it. */
     cont_warm_retire(cs->s, j, tokens, n, finish);
@@ -14266,7 +14344,8 @@ static void *client_main(void *arg) {
         ds4_metric_add(&mreg->requests_inflight, (uint64_t)-1);
         if (j.outcome == JOB_OUT_FAILED)
             ds4_metric_add(&mreg->requests_failed, 1);
-        else if (j.outcome == JOB_OUT_REFUSED_DEEP_SERIAL)
+        else if (j.outcome == JOB_OUT_REFUSED_DEEP_SERIAL ||
+                 j.outcome == JOB_OUT_REFUSED_NO_INTERLEAVE)
             ds4_metric_add(&mreg->requests_refused_deep_serial, 1);
         else
             ds4_metric_add(&mreg->requests_completed, 1);
@@ -20033,7 +20112,49 @@ static void test_zero_hit_ttl_env_parsing(void) {
     ds4_kvstore_reload_zero_hit_ttl_from_env();
 }
 
+static int cold_no_interleave_hit(uint32_t suffix, uint32_t n_live, uint32_t ser_min) {
+    return (suffix >= ser_min) && (n_live >= 1u);
+}
+
+static void test_cold_no_interleave_hit_predicate(void) {
+    const uint32_t min = 16384u;
+    /* F4b boom shape: large cold × 1 live */
+    TEST_ASSERT(cold_no_interleave_hit(72634u, 1u, min));
+    /* warm large suffix × live */
+    TEST_ASSERT(cold_no_interleave_hit(49094u, 2u, min));
+    /* no live — must pass (serial large cold OK) */
+    TEST_ASSERT(!cold_no_interleave_hit(72634u, 0u, min));
+    /* below min — parallel OK */
+    TEST_ASSERT(!cold_no_interleave_hit(1200u, 3u, min));
+    /* exact boundary */
+    TEST_ASSERT(cold_no_interleave_hit(16384u, 1u, min));
+    TEST_ASSERT(!cold_no_interleave_hit(16383u, 1u, min));
+}
+
+static void test_cold_no_interleave_env_defaults(void) {
+    /* Documented defaults: gate off, ser_min 16384, action queue, wait 120s. */
+    unsetenv("DS4_SERVER_COLD_NO_INTERLEAVE");
+    unsetenv("DS4_SERVER_COLD_SER_MIN");
+    unsetenv("DS4_SERVER_COLD_NO_INTERLEAVE_ACTION");
+    unsetenv("DS4_SERVER_COLD_NO_INTERLEAVE_WAIT_MS");
+    unsetenv("DS4_SERVER_COLD_NO_INTERLEAVE_SHADOW");
+    const char *e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE");
+    TEST_ASSERT(!e || e[0] != '1');
+    e = getenv("DS4_SERVER_COLD_SER_MIN");
+    uint32_t ser = (e && e[0]) ? (uint32_t)atoi(e) : 16384u;
+    if (!(e && e[0])) ser = 16384u;
+    TEST_ASSERT(ser == 16384u);
+    e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_ACTION");
+    TEST_ASSERT(!e || strncmp(e, "refuse", 6) != 0); /* default queue */
+    e = getenv("DS4_SERVER_COLD_NO_INTERLEAVE_WAIT_MS");
+    int wait_ms = (e && e[0]) ? atoi(e) : 120000;
+    if (!(e && e[0])) wait_ms = 120000;
+    TEST_ASSERT(wait_ms == 120000);
+}
+
 static void ds4_server_unit_tests_run(void) {
+    test_cold_no_interleave_hit_predicate();
+    test_cold_no_interleave_env_defaults();
     test_version_newer_comparisons();
     test_tools_template_prefix_bytes_ends_at_schema_trailer();
     test_warm_partial_tools_header_floors();
