@@ -10250,6 +10250,69 @@ static char *build_toolless_thinking_visible_text(const request *r,
     return buf_take(&visible);
 }
 
+/* An OpenAI Chat tool turn sets prompt_preserves_reasoning, because the tool
+ * schemas make the history tool-context and render_chat_prompt_text WOULD
+ * replay reasoning it was given.  But an ordinary Chat client does not send
+ * hidden reasoning back on the follow-up, so the raw think+DSML key it was
+ * indexed under never comes back and the whole trunk re-prefills.  For that
+ * protocol, key on the visible empty-reason transcript instead.  Anthropic and
+ * Responses have their own live continuation paths and keep them. */
+static bool should_use_openai_chat_tool_visible_key(const request *r, int finish) {
+    return finish && r &&
+           r->api == API_OPENAI &&
+           r->kind == REQ_CHAT &&
+           r->has_tools &&
+           ds4_think_mode_enabled(r->think_mode);
+}
+
+/* The visible key: the prompt without its trailing <think>, then the tool
+ * checkpoint suffix built with NULL reasoning (</think> + content + DSML +
+ * eos) -- byte-for-byte what the next render produces for a Chat client that
+ * replays no reasoning.  append_dsml_tool_calls_text prefers the exact sampled
+ * raw_dsml, so no second hand-written serialization can drift from it.
+ * Returns NULL (retire without a record) when the shape cannot be keyed. */
+static char *build_openai_chat_tool_visible_text(const request *r,
+                                                 const char *generated) {
+    if (!r || !r->prompt_text || !generated) return NULL;
+    if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
+
+    size_t pt_len = strlen(r->prompt_text);
+    static const char open_tag[] = "<think>";
+    const size_t open_len = sizeof(open_tag) - 1u;
+    if (pt_len < open_len ||
+        memcmp(r->prompt_text + (pt_len - open_len), open_tag, open_len) != 0)
+        return NULL;
+    pt_len -= open_len;
+    if (pt_len == 0) return NULL;
+
+    /* Fail closed on an unclosed thinking block instead of trusting the
+     * parser's soft ignore: DSML trapped inside reasoning is not a tool call
+     * and must never be indexed as one. */
+    if (!find_last_substr(generated, "</think>")) return NULL;
+
+    char *content = NULL;
+    char *reasoning = NULL;
+    tool_calls calls = {0};
+    if (!parse_generated_message_ex(generated, /*require_thinking_closed*/true,
+                                    &content, &reasoning, &calls)) {
+        free(content);
+        free(reasoning);
+        tool_calls_free(&calls);
+        return NULL;
+    }
+    char *suffix = build_tool_checkpoint_suffix(r, content, NULL, &calls);
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    if (!suffix) return NULL;
+
+    buf visible = {0};
+    buf_append(&visible, r->prompt_text, pt_len);
+    buf_puts(&visible, suffix);
+    free(suffix);
+    return buf_take(&visible);
+}
+
 static void remember_thinking_checkpoint(server *s, const job *j, const char *ctx,
                                          uint64_t trace_id, const char *content) {
     char *visible = build_toolless_thinking_visible_text(&j->req, content);
@@ -12092,18 +12155,25 @@ static void cont_append_committed_text(server *s, buf *b, const int *tokens, int
  * verbatim.  Stop-finish rows build records that simply never match
  * (committed post-stop tokens) -- harmless.
  *
- * Thinking rows need a key the NEXT rendering will actually reproduce, and
- * prompt_preserves_reasoning already says which one that is:
+ * Thinking rows need a key the NEXT rendering will actually reproduce.  In
+ * order of preference:
  *
- *   - preserved (the history carries tool context, so render_chat_prompt_text
- *     replays the reasoning): the raw key is what comes back, retire normally.
- *   - otherwise: key on the VISIBLE transcript, as the session path already
- *     does (build_toolless_thinking_visible_text).  The payload stays the
- *     bank's committed frontier, which cont_warm_pick pairs with a tokenized
- *     suffix, so hidden reasoning stays in KV and is never re-prefilled.
+ *   1. OpenAI Chat + tools + a clean finish: the visible empty-reason key
+ *      (build_openai_chat_tool_visible_text).  This is checked BEFORE
+ *      prompt_preserves_reasoning, because tool schemas set that flag even
+ *      though a Chat client never replays the hidden reasoning -- the raw key
+ *      would be indexed and then never matched.  Anthropic and Responses are
+ *      excluded: their own live continuation paths already handle them.
+ *   2. non-thinking or prompt_preserves_reasoning (the history really does
+ *      carry the reasoning back): the raw prompt + committed generation.
+ *   3. an aborted decode: the prompt alone, so an identical retry resumes.
+ *   4. otherwise toolless Chat with a closed thinking block: the VISIBLE
+ *      transcript, as the session path already does
+ *      (build_toolless_thinking_visible_text).  The payload stays the bank's
+ *      committed frontier, which cont_warm_pick pairs with a tokenized suffix,
+ *      so hidden reasoning stays in KV and is never re-prefilled.
  *
- * Same gates as should_remember_thinking_checkpoint(): chat only, tool-less,
- * a clean finish, and a closed thinking block.  Anything else retires without
+ * Anything else -- including a key the shape cannot produce -- retires without
  * a record, as before. */
 static void cont_warm_retire(server *s, job *j, const int *tokens, int n,
                              int finish) {
@@ -12155,8 +12225,17 @@ static void cont_warm_retire(server *s, job *j, const int *tokens, int n,
     if (!j->req.prompt_text || !j->req.prompt_text[0]) return;
 
     buf tb = {0};
-    if (!ds4_think_mode_enabled(j->req.think_mode) ||
-        j->req.prompt_preserves_reasoning)
+    if (should_use_openai_chat_tool_visible_key(&j->req, finish)) {
+        buf gen = {0};
+        cont_append_committed_text(s, &gen, tokens, n);
+        char *visible = build_openai_chat_tool_visible_text(
+            &j->req, gen.ptr ? gen.ptr : "");
+        buf_free(&gen);
+        if (!visible) return;          /* not keyable -- retire without a record */
+        buf_puts(&tb, visible);
+        free(visible);
+    } else if (!ds4_think_mode_enabled(j->req.think_mode) ||
+               j->req.prompt_preserves_reasoning)
     {
         buf_puts(&tb, j->req.prompt_text);
         cont_append_committed_text(s, &tb, tokens, n);
@@ -17430,6 +17509,172 @@ static void test_tool_checkpoint_suffix_is_future_prompt_canonical(void) {
     tool_schema_orders_free(&orders);
 }
 
+/* P0-5: the visible-key gate is protocol-scoped -- OpenAI Chat with tools and
+ * thinking on a clean finish, nothing else. */
+static void test_openai_chat_tool_visible_gate(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_HIGH;
+    TEST_ASSERT(should_use_openai_chat_tool_visible_key(&r, /*finish*/1));
+    /* An abort keeps the stock aborted-decode record path. */
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, /*finish*/0));
+
+    r.api = API_ANTHROPIC;
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, 1));
+    r.api = API_RESPONSES;
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, 1));
+    r.api = API_OPENAI;
+    r.kind = REQ_COMPLETION;
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, 1));
+    r.kind = REQ_CHAT;
+    r.has_tools = false;
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, 1));
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_NONE;
+    TEST_ASSERT(!should_use_openai_chat_tool_visible_key(&r, 1));
+    request_free(&r);
+}
+
+/* P0-5: the visible key must be byte-identical to what the next render
+ * produces for a Chat client that replays no reasoning -- otherwise the record
+ * is indexed under a key nothing ever matches. */
+static void test_openai_chat_tool_visible_key_is_future_prompt_canonical(void) {
+    tool_schema_orders orders = make_bash_order();
+    const char *tool_schemas =
+        "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{},\"description\":{},\"timeout\":{}}}}";
+
+    chat_msgs prefix_msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("inspect");
+    chat_msgs_push(&prefix_msgs, user);
+    char *prompt_text = render_chat_prompt_text(&prefix_msgs, tool_schemas,
+                                                &orders, DS4_THINK_HIGH);
+
+    const char *generated =
+        "need a tool</think>\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        "<｜DSML｜invoke name=\"bash\">\n"
+        "<｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\n"
+        "</｜DSML｜tool_calls>";
+
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = prompt_text;
+    r.prompt_preserves_reasoning = true;   /* schemas set it; the gate wins */
+    r.tool_orders = orders;
+    memset(&orders, 0, sizeof(orders));
+
+    TEST_ASSERT(should_use_openai_chat_tool_visible_key(&r, 1));
+    char *visible = build_openai_chat_tool_visible_text(&r, generated);
+    TEST_ASSERT(visible != NULL);
+    /* The hidden reasoning is not part of the key. */
+    TEST_ASSERT(strstr(visible, "need a tool") == NULL);
+
+    chat_msgs history_msgs = {0};
+    chat_msg user2 = {0};
+    user2.role = xstrdup("user");
+    user2.content = xstrdup("inspect");
+    chat_msgs_push(&history_msgs, user2);
+    char *content = NULL;
+    char *reasoning = NULL;
+    tool_calls calls = {0};
+    TEST_ASSERT(parse_generated_message_ex(generated, false, &content,
+                                           &reasoning, &calls));
+    chat_msg assistant = {0};
+    assistant.role = xstrdup("assistant");
+    assistant.reasoning = NULL;            /* a Chat client resends none */
+    assistant.content = xstrdup(content ? content : "");
+    assistant.calls = calls;
+    memset(&calls, 0, sizeof(calls));
+    chat_msgs_push(&history_msgs, assistant);
+    char *future_prompt = render_chat_prompt_text(&history_msgs, tool_schemas,
+                                                  &r.tool_orders, DS4_THINK_HIGH);
+    TEST_ASSERT(!strcmp(visible, future_prompt));
+
+    free(future_prompt);
+    free(visible);
+    free(content);
+    free(reasoning);
+    chat_msgs_free(&history_msgs);
+    chat_msgs_free(&prefix_msgs);
+    tool_calls_free(&calls);
+    r.prompt_text = NULL;                  /* owned by prompt_text below */
+    free(prompt_text);
+    request_free(&r);
+    tool_schema_orders_free(&orders);
+}
+
+/* P0-5: the key replays the exact sampled DSML rather than a re-serialization
+ * that could drift from it. */
+static void test_openai_chat_tool_visible_key_prefers_raw_dsml(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text =
+        xstrdup("<｜begin▁of▁sentence｜><｜User｜>x<｜Assistant｜><think>");
+
+    const char *generated =
+        "plan</think>\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        "<｜DSML｜invoke name=\"bash\">\n"
+        "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\n"
+        "</｜DSML｜tool_calls>";
+    char *visible = build_openai_chat_tool_visible_text(&r, generated);
+    TEST_ASSERT(visible != NULL);
+    TEST_ASSERT(strstr(visible, "echo hi") != NULL);
+    TEST_ASSERT(strstr(visible, "plan") == NULL);
+    free(visible);
+    request_free(&r);
+}
+
+/* P0-5: DSML that never left an open thinking block is not a tool call, so the
+ * key builder fails closed rather than trusting the parser's soft ignore. */
+static void test_openai_chat_tool_visible_key_rejects_unclosed_thinking(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text =
+        xstrdup("<｜begin▁of▁sentence｜><｜User｜>x<｜Assistant｜><think>");
+
+    const char *unclosed =
+        "still reasoning about a quoted tool block\n"
+        DS4_TOOL_CALLS_START "\n"
+        "<｜DSML｜invoke name=\"bash\">\n"
+        "<｜DSML｜parameter name=\"command\" string=\"true\">danger</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\n"
+        "</｜DSML｜tool_calls>";
+    TEST_ASSERT(find_last_substr(unclosed, "</think>") == NULL);
+    TEST_ASSERT(build_openai_chat_tool_visible_text(&r, unclosed) == NULL);
+
+    /* The same payload after a real close still keys. */
+    const char *closed =
+        "still reasoning</think>\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        "<｜DSML｜invoke name=\"bash\">\n"
+        "<｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\n"
+        "</｜DSML｜tool_calls>";
+    char *visible = build_openai_chat_tool_visible_text(&r, closed);
+    TEST_ASSERT(visible != NULL);
+    TEST_ASSERT(strstr(visible, "pwd") != NULL);
+    TEST_ASSERT(strstr(visible, "danger") == NULL);
+    free(visible);
+    request_free(&r);
+}
+
 static void test_tool_checkpoint_minifies_json_parameters(void) {
     tool_schema_orders orders = {0};
     tool_schema_orders_add_json(&orders,
@@ -19665,6 +19910,10 @@ static void ds4_server_unit_tests_run(void) {
     test_thinking_dsml_is_not_executable_before_think_close();
     test_thinking_dsml_after_think_close_is_executable();
     test_tool_checkpoint_suffix_is_future_prompt_canonical();
+    test_openai_chat_tool_visible_gate();
+    test_openai_chat_tool_visible_key_is_future_prompt_canonical();
+    test_openai_chat_tool_visible_key_prefers_raw_dsml();
+    test_openai_chat_tool_visible_key_rejects_unclosed_thinking();
     test_tool_checkpoint_minifies_json_parameters();
     test_tool_memory_replays_sampled_dsml();
     test_anthropic_tool_memory_replays_sampled_dsml();
