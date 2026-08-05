@@ -9164,24 +9164,28 @@ static void kv_cache_store_current(server *s, const char *reason) {
  * warm record; the payload restores through
  * ds4_kvstore_try_restore_bank_text at admission.  Runs on the worker
  * thread under gen_mu (evict sites) or after client drain (shutdown) --
- * the bank is idle by construction at both. */
-static void kv_cache_store_bank(server *s, int bank, const char *reason,
-                                int min_committed) {
-    if (min_committed <= 0) return;
-    if (!s->kv.enabled || !s->batch_ctx || !s->warm) return;
-    if (bank < 0 || bank >= s->batch_ctx_max_seq || !s->warm[bank].valid) return;
-    if (!s->warm[bank].text || s->warm[bank].len == 0) return;
+ * the bank is idle by construction at both.
+ *
+ * Returns 1 = persisted, 0 = nothing to persist for this tier (skip),
+ * -1 = there WAS content to persist and it failed.  The disk-restore
+ * overwrite gate needs that distinction to fail closed. */
+static int kv_cache_store_bank(server *s, int bank, const char *reason,
+                               int min_committed) {
+    if (min_committed <= 0) return 0;
+    if (!s->kv.enabled || !s->batch_ctx || !s->warm) return 0;
+    if (bank < 0 || bank >= s->batch_ctx_max_seq || !s->warm[bank].valid) return 0;
+    if (!s->warm[bank].text || s->warm[bank].len == 0) return 0;
     const int *htok = NULL;
     const int hl = ds4_batch_ctx_bank_committed(s->batch_ctx, bank, &htok);
-    if (!htok || hl < min_committed) return;
+    if (!htok || hl < min_committed) return 0;
     char err[160] = {0};
     ds4_session_payload_file staged = {0};
     if (ds4_cont_bank_stage_payload(s->batch_ctx, (uint32_t)bank, &staged,
                                     err, sizeof(err)) != 0) {
         server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: bank persist skipped bank=%d reason=%s: %s",
+                   "ds4-server: bank persist failed bank=%d reason=%s: %s",
                    bank, reason, err);
-        return;
+        return -1;
     }
     ds4_tokens tokens = { (int *)htok, (int)hl, (int)hl };
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
@@ -9194,12 +9198,75 @@ static void kv_cache_store_bank(server *s, int bank, const char *reason,
                         s->warm[bank].text, 0, "bank",
                         &hooks, &staged, err, sizeof(err));
     ds4_session_payload_file_free(&staged);
-    if (ok) {
-        s->warm[bank].stored_tokens = hl;   /* v0.5.1 inc3b pacing marker */
+    if (!ok) {
         server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: bank persisted bank=%d tokens=%u reason=%s",
-                   bank, hl, reason);
+                   "ds4-server: bank persist failed bank=%d reason=%s: %s",
+                   bank, reason, err[0] ? err : "store rejected");
+        return -1;
     }
+    s->warm[bank].stored_tokens = hl;       /* v0.5.1 inc3b pacing marker */
+    server_log(DS4_LOG_KVCACHE,
+               "ds4-server: bank persisted bank=%d tokens=%u reason=%s",
+               bank, hl, reason);
+    return 1;
+}
+
+/* Disk-restore overwrite gate: when the victim holds persistable content
+ * (>= disk_persist_min), the persist must SUCCEED before the record is
+ * invalidated and the bank overwritten -- otherwise a restore that displaces
+ * a deep live trunk can lose it outright.  persist_rc matches
+ * kv_cache_store_bank: 1 ok, 0 nothing to persist, -1 failed. */
+static int disk_restore_allow_overwrite(int need_persist, int persist_rc) {
+    if (!need_persist) return 1;
+    return persist_rc > 0 ? 1 : 0;
+}
+
+/* Stable disk identity for a restore that persists first: the persist inserts
+ * (and may GC / reorder) store entries, so the index the lookup returned is
+ * not trustworthy afterwards.  Pin sha + path + tokens + text_bytes before
+ * kv_cache_store_bank, re-resolve after, and restore ONLY that entry. */
+typedef struct {
+    char     sha[41];
+    char     path[512];
+    uint32_t tokens;
+    uint64_t text_bytes;
+    int      pinned;
+} disk_restore_id;
+
+static int disk_restore_id_pin(const ds4_kvstore *kv, int idx,
+                               disk_restore_id *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!kv || !kv->enabled || idx < 0 || idx >= kv->len) return 0;
+    const ds4_kvstore_entry *e = &kv->entry[idx];
+    if (!e->sha[0] || !e->path || !e->path[0]) return 0;
+    memcpy(out->sha, e->sha, 40);
+    out->sha[40] = '\0';
+    snprintf(out->path, sizeof(out->path), "%s", e->path);
+    out->tokens = e->tokens;
+    out->text_bytes = e->text_bytes;
+    out->pinned = 1;
+    return 1;
+}
+
+/* Re-resolve the pinned identity after the persist.  Fail CLOSED on any
+ * sha / path / tokens / text_bytes drift or a missing file -- never fall
+ * back to a fresh lookup, which could silently restore a different record
+ * (e.g. the longer prefix the persist just inserted). */
+static int disk_restore_id_resolve(const ds4_kvstore *kv,
+                                   const disk_restore_id *id) {
+    if (!kv || !kv->enabled || !id || !id->pinned || !id->sha[0]) return -1;
+    for (int i = 0; i < kv->len; i++) {
+        const ds4_kvstore_entry *e = &kv->entry[i];
+        if (!e->sha[0] || memcmp(e->sha, id->sha, 40) != 0) continue;
+        if (e->tokens != id->tokens) continue;
+        if (e->text_bytes != id->text_bytes) continue;
+        if (!e->path || !e->path[0]) return -1;
+        if (strcmp(e->path, id->path) != 0) return -1;
+        if (access(e->path, F_OK) != 0) return -1;
+        return i;
+    }
+    return -1;
 }
 
 static void kv_cache_note_store(kv_disk_cache *kc, int tokens) {
@@ -12195,23 +12262,52 @@ static int warm_victim_pick(const server *s, const bool *occ, int excl, bool evi
 }
 
 /* v0.3 durable banks: victim pick for a DISK-tier restore.  Prefer a
- * NO-VALUE or superseded bank; a disk record at or past disk_persist_min
- * may also displace a SHALLOW live record -- mirroring the depth-split evict
- * tiers, and never a pin-tier record -- so bank churn cannot permanently
- * lock deep trunks out of the disk tier.  (Factored out of cont_warm_pick
- * in v0.5.1 so the partial disk path shares the exact rules.) */
+ * NO-VALUE or superseded bank; when there is none and the disk record itself
+ * is at or past disk_persist_min, fall to the plain LRU -- including a DEEP
+ * record, exactly the eviction authority a cold admit already has.  The old
+ * "never displace deep" veto looked conservative but was the bug: on a busy
+ * server every bank eventually holds a deep trunk, so a durable deep disk
+ * record was locked out of its own tier forever and re-prefilled from cold
+ * on every boot.  Safety comes from the caller's persist-before-overwrite
+ * gate (kv_cache_store_bank must succeed), not from refusing to serve.
+ * (Factored out of cont_warm_pick in v0.5.1 so the partial disk path shares
+ * the exact rules.) */
 static int cont_disk_victim_pick(const server *s, const bool *occ,
                                  uint32_t rec_tokens) {
     int rb = warm_victim_pick(s, occ, -1, false);
     if (rb < 0 && s->disk_persist_min > 0 &&
-        rec_tokens >= (uint32_t)s->disk_persist_min) {
+        rec_tokens >= (uint32_t)s->disk_persist_min)
         rb = warm_victim_pick(s, occ, -1, true);
-        if (rb >= 0) {
-            const int vc = ds4_batch_ctx_bank_committed(s->batch_ctx, rb, NULL);
-            if (vc >= s->warm_pin_min) rb = -1;   /* never displace deep */
-        }
-    }
     return rb;
+}
+
+/* v0.3 durable banks: claim victim bank rb for a disk restore of a record
+ * holding rec_tokens.  Persists the victim first when it carries persistable
+ * depth and fails CLOSED if that persist fails (the victim is left intact and
+ * the caller falls through to partial/cold).  On success the victim's warm
+ * record is already invalidated, so a restore that fails afterwards cannot
+ * leave a stale record describing the destroyed transcript.  Returns true
+ * when the bank is the caller's to overwrite. */
+static bool cont_disk_restore_claim_bank(server *s, int rb, uint32_t rec_tokens) {
+    if (rb < 0) return false;
+    const int vc = ds4_batch_ctx_bank_committed(s->batch_ctx, rb, NULL);
+    if (s->warm[rb].valid && s->warm_pin_min > 0 && vc >= s->warm_pin_min)
+        server_log(DS4_LOG_GENERATION,
+                   "ds4-server: disk-restore evicting DEEP record bank=%d committed=%d (disk entry tokens=%u)",
+                   rb, vc, rec_tokens);
+    const int need_persist = (s->warm[rb].valid && s->disk_persist_min > 0 &&
+                              vc >= s->disk_persist_min) ? 1 : 0;
+    const int persist_rc = need_persist
+        ? kv_cache_store_bank(s, rb, "bank-evict", s->disk_persist_min)
+        : 0;
+    if (!disk_restore_allow_overwrite(need_persist, persist_rc)) {
+        server_log(DS4_LOG_GENERATION,
+                   "ds4-server: disk-restore aborted bank=%d (persist failed; leaving victim intact)",
+                   rb);
+        return false;
+    }
+    warm_rec_invalidate(s, rb);
+    return true;
 }
 
 /* Placement (and warm-continuation) pick for job j's admit.  On a record match
@@ -12289,29 +12385,41 @@ static void cont_warm_pick(server *s, cont_sched *cs, job *j, ds4_cont_request *
     }
     /* v0.3 durable pinned banks: no live record prefixes this request --
      * try the disk tier before falling to partial/cold.  Restores prefer a
-     * NO-VALUE or superseded bank; a disk record at or past
-     * disk_persist_min may also displace a SHALLOW live record -- mirroring
-     * the depth-split evict tiers -- so bank churn cannot permanently lock
-     * deep trunks out of the disk tier.
-     * The restored text becomes the bank's warm record, so the normal
-     * placement below and the engine's frontier validation treat it
-     * exactly like a live retirement. */
+     * NO-VALUE or superseded bank; when there is none and the record is at or
+     * past disk_persist_min, a deep live victim is allowed too (see
+     * cont_disk_victim_pick).  Strict order: pick victim -> persist it (if it
+     * carries depth) -> verify the persist -> invalidate -> re-resolve the
+     * pinned disk identity -> restore.  The restored text becomes the bank's
+     * warm record, so the normal placement below and the engine's frontier
+     * validation treat it exactly like a live retirement. */
     if (best < 0 && plen && s->kv.enabled) {
         int rb = -1;
+        disk_restore_id disk_id = {0};
         const int didx = ds4_kvstore_find_text_prefix(&s->kv, ptext,
                              ds4_engine_model_id(s->engine),
                              ds4_engine_routed_quant_bits(s->engine),
                              s->serial_boot_ctx);   /* bank tier: serving ctx */
-        if (didx >= 0)
-            rb = cont_disk_victim_pick(s, occ, s->kv.entry[didx].tokens);
-        if (rb >= 0) {
+        if (didx >= 0 && disk_restore_id_pin(&s->kv, didx, &disk_id))
+            rb = cont_disk_victim_pick(s, occ, disk_id.tokens);
+        else if (didx >= 0)
+            server_log(DS4_LOG_GENERATION,
+                       "ds4-server: disk-restore aborted (unable to pin disk identity at idx=%d)",
+                       didx);
+        if (cont_disk_restore_claim_bank(s, rb, disk_id.tokens)) {
+            /* The persist above can insert / GC / reorder entries, so the
+             * lookup index is stale -- restore only the pinned identity. */
+            const int ridx = disk_restore_id_resolve(&s->kv, &disk_id);
             char *rtext = NULL;
             size_t rlen = 0;
-            const int rtok = ds4_kvstore_try_restore_bank_text(&s->kv,
-                                 s->engine, s->serial_boot_ctx, s->batch_ctx,
-                                 (uint32_t)rb, ptext, &rtext, &rlen);
-            if (rtok > 0) {
-                warm_rec_invalidate(s, rb);
+            int rtok = 0;
+            if (ridx < 0)
+                server_log(DS4_LOG_GENERATION,
+                           "ds4-server: disk-restore aborted bank=%d (pinned identity lost after persist)",
+                           rb);
+            else
+                rtok = ds4_kvstore_try_restore_bank_entry(&s->kv, s->batch_ctx,
+                           (uint32_t)rb, ridx, &rtext, &rlen);
+            if (rtok > 0 && rtext && rlen > 0) {
                 s->warm[rb].text = rtext;
                 s->warm[rb].len = rlen;
                 s->warm[rb].valid = true;
@@ -12321,11 +12429,25 @@ static void cont_warm_pick(server *s, cont_sched *cs, job *j, ds4_cont_request *
                 server_log(DS4_LOG_GENERATION,
                            "ds4-server: bank restore admit bank=%d bytes=%zu",
                            rb, rlen);
-                if (rlen > 0 && rlen < plen &&
+                if (rlen < plen &&
                     byte_prefix_match(ptext, plen, rtext, rlen)) {
                     best = rb;
                     best_len = rlen;
+                } else {
+                    /* The entry-bound restore skips the exact path's prefix
+                     * check, so verify here: not a usable prefix of THIS
+                     * request -- drop the record and fall through. */
+                    warm_rec_invalidate(s, rb);
+                    server_log(DS4_LOG_GENERATION,
+                               "ds4-server: disk-restore bank=%d unused (not a request prefix)",
+                               rb);
                 }
+            } else {
+                free(rtext);
+                /* Destination already invalidated -- no stale warm record. */
+                server_log(DS4_LOG_GENERATION,
+                           "ds4-server: disk-restore failed bank=%d; falling back",
+                           rb);
             }
         }
     }
@@ -12428,16 +12550,31 @@ full_commit:
                                  ds4_engine_routed_quant_bits(s->engine),
                                  s->serial_boot_ctx, dfloor, &dlcp);
             if (didx >= 0) {
-                const int rb = cont_disk_victim_pick(s, occ,
-                                   s->kv.entry[didx].tokens);
-                if (rb >= 0) {
+                /* Same persist-before-overwrite + pinned-identity discipline as
+                 * the exact restore above: the partial tier displaces live
+                 * records too, deep ones included. */
+                disk_restore_id disk_id = {0};
+                int rb = -1;
+                if (disk_restore_id_pin(&s->kv, didx, &disk_id))
+                    rb = cont_disk_victim_pick(s, occ, disk_id.tokens);
+                else
+                    server_log(DS4_LOG_GENERATION,
+                               "ds4-server: disk-restore aborted (unable to pin disk identity at idx=%d partial=1)",
+                               didx);
+                if (cont_disk_restore_claim_bank(s, rb, disk_id.tokens)) {
+                    const int ridx = disk_restore_id_resolve(&s->kv, &disk_id);
                     char *rtext = NULL;
                     size_t rlen = 0;
-                    const int rtok = ds4_kvstore_try_restore_bank_entry(&s->kv,
-                                         s->batch_ctx, (uint32_t)rb, didx,
-                                         &rtext, &rlen);
-                    if (rtok > 0) {
-                        warm_rec_invalidate(s, rb);
+                    int rtok = 0;
+                    if (ridx < 0)
+                        server_log(DS4_LOG_GENERATION,
+                                   "ds4-server: disk-restore aborted bank=%d (pinned identity lost after persist, partial=1)",
+                                   rb);
+                    else
+                        rtok = ds4_kvstore_try_restore_bank_entry(&s->kv,
+                                   s->batch_ctx, (uint32_t)rb, ridx,
+                                   &rtext, &rlen);
+                    if (rtok > 0 && rtext && rlen > 0) {
                         s->warm[rb].text = rtext;
                         s->warm[rb].len = rlen;
                         s->warm[rb].valid = true;
@@ -12449,6 +12586,25 @@ full_commit:
                                    rb, rlen, dlcp);
                         pb = rb;
                         plcp = dlcp;
+                    } else {
+                        free(rtext);
+                        /* Destination already invalidated; if it WAS the best
+                         * live trunk, it is gone -- re-rank what is left. */
+                        server_log(DS4_LOG_GENERATION,
+                                   "ds4-server: disk-restore failed bank=%d; falling back (partial=1)",
+                                   rb);
+                        if (pb == rb) {
+                            pb = -1;
+                            plcp = 0;
+                            for (int b2 = 0; b2 < s->batch_ctx_max_seq; b2++) {
+                                if (occ[b2] || !s->warm[b2].valid ||
+                                    s->warm[b2].len == 0) continue;
+                                const size_t l = byte_common_prefix(ptext, plen,
+                                                     s->warm[b2].text,
+                                                     s->warm[b2].len);
+                                if (l > plcp) { plcp = l; pb = b2; }
+                            }
+                        }
                     }
                 }
             }
@@ -19163,8 +19319,118 @@ static void test_version_newer_comparisons(void) {
     TEST_ASSERT(version_newer("v0.5.3", "v0.5.2-14-gabc123"));
 }
 
+/* P0-2: the disk-restore overwrite gate.  A victim carrying persistable depth
+ * may only be overwritten once its persist SUCCEEDED; a victim with nothing to
+ * persist is always fair game. */
+static void test_disk_restore_persist_before_overwrite_gate(void) {
+    TEST_ASSERT(disk_restore_allow_overwrite(1, 1));
+    TEST_ASSERT(!disk_restore_allow_overwrite(1, 0));
+    TEST_ASSERT(!disk_restore_allow_overwrite(1, -1));
+    TEST_ASSERT(disk_restore_allow_overwrite(0, 0));
+    TEST_ASSERT(disk_restore_allow_overwrite(0, -1));
+    TEST_ASSERT(disk_restore_allow_overwrite(0, 1));
+}
+
+/* P0-2: eligibility for a disk restore is keyed on the DISK RECORD's depth
+ * (disk_persist_min), never vetoed by the live victim being deep -- the old
+ * "never displace deep" rule locked durable trunks out of their own tier. */
+static void test_disk_restore_deep_victim_not_pin_blocked(void) {
+    const int warm_pin_min = 65536, disk_persist_min = 10000;
+    const int deep_committed = 70000;
+    TEST_ASSERT(deep_committed >= warm_pin_min);
+    /* A deep victim only changes whether a persist is REQUIRED first ... */
+    TEST_ASSERT(deep_committed >= disk_persist_min);
+    /* ... and with that persist done, the overwrite is allowed. */
+    TEST_ASSERT(disk_restore_allow_overwrite(1, 1));
+    /* Denial comes from persist failure alone. */
+    TEST_ASSERT(!disk_restore_allow_overwrite(1, -1));
+}
+
+/* P0-2: the persist that precedes the overwrite inserts (and may GC/reorder)
+ * store entries, so the restore must be bound to a pinned identity and fail
+ * closed on any drift -- never re-resolve by prefix lookup, which could land
+ * on the longer record the persist just wrote. */
+static void test_disk_restore_identity_pin_resolve(void) {
+    ds4_kvstore kv = {0};
+    kv.enabled = true;
+    kv.len = 3;
+    kv.entry = xmalloc(3 * sizeof(*kv.entry));
+    memset(kv.entry, 0, 3 * sizeof(*kv.entry));
+    const uint32_t toks[3] = { 1000, 44000, 90000 };
+    const uint64_t tbytes[3] = { 100, 4400, 9000 };
+    for (int i = 0; i < 3; i++) {
+        char p[64], label[32];
+        snprintf(p, sizeof(p), "/tmp/ds4-disk-id-%d.kv", i);
+        kv.entry[i].path = xstrdup(p);
+        kv.entry[i].tokens = toks[i];
+        kv.entry[i].text_bytes = tbytes[i];
+        FILE *tf = fopen(p, "wb");
+        if (tf) fclose(tf);
+        snprintf(label, sizeof(label), "entry-%d", i);
+        ds4_kvstore_sha1_bytes_hex(label, strlen(label), kv.entry[i].sha);
+    }
+
+    disk_restore_id id = {0};
+    TEST_ASSERT(disk_restore_id_pin(&kv, 1, &id) == 1);
+    TEST_ASSERT(id.pinned && id.tokens == 44000 && id.text_bytes == 4400);
+    TEST_ASSERT(disk_restore_id_resolve(&kv, &id) == 1);
+    /* Out-of-range / entry without an identity: pin refuses (fail closed). */
+    TEST_ASSERT(disk_restore_id_pin(&kv, 3, &id) == 0);
+    TEST_ASSERT(disk_restore_id_pin(&kv, 1, &id) == 1);
+
+    /* Persist-like reorder: a LONGER prefix lands at index 0 and the pinned
+     * candidate slides to 3. */
+    {
+        ds4_kvstore_entry *neu = xmalloc(4 * sizeof(*neu));
+        memset(neu, 0, 4 * sizeof(*neu));
+        neu[0].tokens = 99999;
+        neu[0].text_bytes = 9999;
+        neu[0].path = xstrdup("/tmp/ds4-disk-id-longer.kv");
+        { FILE *tf = fopen(neu[0].path, "wb"); if (tf) fclose(tf); }
+        ds4_kvstore_sha1_bytes_hex("longer-prefix", 13, neu[0].sha);
+        neu[1] = kv.entry[0];
+        neu[2] = kv.entry[2];
+        neu[3] = kv.entry[1];          /* the pinned candidate */
+        free(kv.entry);
+        kv.entry = neu;
+        kv.len = 4;
+    }
+    const int resolved = disk_restore_id_resolve(&kv, &id);
+    TEST_ASSERT(resolved == 3);        /* NOT 0: never the new longer prefix */
+    TEST_ASSERT(!strcmp(kv.entry[resolved].path, id.path));
+    TEST_ASSERT(memcmp(kv.entry[resolved].sha, id.sha, 40) == 0);
+    TEST_ASSERT(kv.entry[resolved].tokens == id.tokens);
+    TEST_ASSERT(kv.entry[resolved].text_bytes == id.text_bytes);
+
+    /* Every identity field drifting fails closed. */
+    { disk_restore_id bad = id; bad.tokens++;
+      TEST_ASSERT(disk_restore_id_resolve(&kv, &bad) == -1); }
+    { disk_restore_id bad = id; bad.text_bytes++;
+      TEST_ASSERT(disk_restore_id_resolve(&kv, &bad) == -1); }
+    { disk_restore_id bad = id;
+      snprintf(bad.path, sizeof(bad.path), "%s", "/tmp/ds4-disk-id-wrong.kv");
+      TEST_ASSERT(disk_restore_id_resolve(&kv, &bad) == -1); }
+    { disk_restore_id bad = id;
+      ds4_kvstore_sha1_bytes_hex("other", 5, bad.sha);
+      TEST_ASSERT(disk_restore_id_resolve(&kv, &bad) == -1); }
+
+    /* The pinned file GC'd out from under us fails closed. */
+    unlink(kv.entry[3].path);
+    TEST_ASSERT(disk_restore_id_resolve(&kv, &id) == -1);
+
+    for (int i = 0; i < kv.len; i++) {
+        if (!kv.entry[i].path) continue;
+        unlink(kv.entry[i].path);
+        free(kv.entry[i].path);
+    }
+    free(kv.entry);
+}
+
 static void ds4_server_unit_tests_run(void) {
     test_version_newer_comparisons();
+    test_disk_restore_persist_before_overwrite_gate();
+    test_disk_restore_deep_victim_not_pin_blocked();
+    test_disk_restore_identity_pin_resolve();
     test_request_defaults_use_min_p_filtering();
     test_reasoning_effort_mapping();
     test_api_thinking_controls_parse();
