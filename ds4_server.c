@@ -2443,14 +2443,16 @@ static char *render_chat_prompt_text(const chat_msgs *msgs, const char *tool_sch
         } else if (!strcmp(m->role, "assistant")) {
             if (pending_assistant) {
                 buf_puts(&out, "<｜Assistant｜>");
-                if (think) {
-                    if (tool_context || i > last_user_idx) {
-                        buf_puts(&out, "<think>");
-                        buf_puts(&out, m->reasoning ? m->reasoning : "");
-                        buf_puts(&out, "</think>");
-                    } else {
-                        buf_puts(&out, "</think>");
-                    }
+                /* The replay gate (tool_context || i > last_user_idx) decides
+                 * WHETHER prior reasoning may replay; the GGUF Jinja template
+                 * then wraps it only when it is truthy, so absent or empty
+                 * reasoning emits a lone closer rather than an empty
+                 * <think></think> pair the model never trained on. */
+                if (think && m->reasoning && m->reasoning[0] &&
+                    (tool_context || i > last_user_idx)) {
+                    buf_puts(&out, "<think>");
+                    buf_puts(&out, m->reasoning);
+                    buf_puts(&out, "</think>");
                 } else {
                     buf_puts(&out, "</think>");
                 }
@@ -2515,9 +2517,12 @@ static char *render_live_tool_tail(const chat_msgs *msgs, int start,
         } else if (!strcmp(m->role, "assistant")) {
             if (pending_assistant) {
                 buf_puts(&out, "<｜Assistant｜>");
-                if (think) {
+                /* Same Jinja markup rule as render_chat_prompt_text: a live
+                 * tool tail is tool-context by construction, so the replay
+                 * gate is already satisfied and only truthiness decides. */
+                if (think && m->reasoning && m->reasoning[0]) {
                     buf_puts(&out, "<think>");
-                    buf_puts(&out, m->reasoning ? m->reasoning : "");
+                    buf_puts(&out, m->reasoning);
                     buf_puts(&out, "</think>");
                 } else {
                     buf_puts(&out, "</think>");
@@ -19576,6 +19581,107 @@ static void test_render_preserves_reasoning_with_tools(void) {
     chat_msgs_free(&msgs);
 }
 
+/* P0-4: an assistant turn whose reasoning is absent or empty must emit a lone
+ * </think> closer, never the empty <think></think> pair -- the GGUF Jinja
+ * template wraps reasoning only when it is truthy, and a shape the model never
+ * saw in training also costs prompt bytes the warm matcher has to carry. */
+static void test_render_tools_missing_reasoning_closes_think_only(void) {
+    chat_msgs msgs = {0};
+    chat_msg user1 = {0};
+    user1.role = xstrdup("user");
+    user1.content = xstrdup("run pwd");
+    chat_msgs_push(&msgs, user1);
+    chat_msg assistant = {0};
+    assistant.role = xstrdup("assistant");
+    assistant.reasoning = xstrdup("");
+    assistant.content = xstrdup("");
+    tool_call tc = {0};
+    tc.name = xstrdup("bash");
+    tc.arguments = xstrdup("{\"command\":\"pwd\"}");
+    tool_calls_push(&assistant.calls, tc);
+    chat_msgs_push(&msgs, assistant);
+    chat_msg tool = {0};
+    tool.role = xstrdup("tool");
+    tool.content = xstrdup("/tmp");
+    chat_msgs_push(&msgs, tool);
+
+    char *prompt = render_chat_prompt_text(&msgs, "{}", NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(strstr(prompt, "<think></think>") == NULL);
+    TEST_ASSERT(strstr(prompt, "<｜Assistant｜></think>") != NULL);
+    TEST_ASSERT(strstr(prompt, "<tool_result>/tmp</tool_result>") != NULL);
+    free(prompt);
+
+    /* A NULL reasoning field behaves the same as an empty one. */
+    free(msgs.v[1].reasoning);
+    msgs.v[1].reasoning = NULL;
+    prompt = render_chat_prompt_text(&msgs, "{}", NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(strstr(prompt, "<think></think>") == NULL);
+    TEST_ASSERT(strstr(prompt, "<｜Assistant｜></think>") != NULL);
+    free(prompt);
+
+    /* Truthy reasoning still wraps. */
+    msgs.v[1].reasoning = xstrdup("need shell");
+    prompt = render_chat_prompt_text(&msgs, "{}", NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(strstr(prompt, "<think>need shell</think>") != NULL);
+    TEST_ASSERT(strstr(prompt, "<think></think>") == NULL);
+    free(prompt);
+    chat_msgs_free(&msgs);
+}
+
+/* P0-4: the truthiness rule must not weaken the replay gate -- an assistant
+ * turn past the last user turn still replays its reasoning. */
+static void test_render_preserves_latest_toolless_assistant_reasoning(void) {
+    chat_msgs msgs = {0};
+    chat_msg user1 = {0};
+    user1.role = xstrdup("user");
+    user1.content = xstrdup("only turn");
+    chat_msgs_push(&msgs, user1);
+    chat_msg assistant = {0};
+    assistant.role = xstrdup("assistant");
+    assistant.reasoning = xstrdup("latest hidden reasoning");
+    assistant.content = xstrdup("answer");
+    chat_msgs_push(&msgs, assistant);
+
+    char *prompt = render_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(strstr(prompt, "<think>latest hidden reasoning</think>") != NULL);
+    TEST_ASSERT(strstr(prompt, "<think></think>") == NULL);
+
+    free(prompt);
+    chat_msgs_free(&msgs);
+}
+
+/* P0-4: render_live_tool_tail carries the same rule -- it is tool-context by
+ * construction, so only truthiness decides the wrap. */
+static void test_render_live_tool_tail_truthy_reasoning_only(void) {
+    chat_msgs msgs = {0};
+    chat_msg tool = {0};
+    tool.role = xstrdup("tool");
+    tool.content = xstrdup("/tmp");
+    chat_msgs_push(&msgs, tool);
+    chat_msg assistant = {0};
+    assistant.role = xstrdup("assistant");
+    assistant.content = xstrdup("done");
+    chat_msgs_push(&msgs, assistant);
+
+    char *tail = render_live_tool_tail(&msgs, 0, DS4_THINK_HIGH);
+    TEST_ASSERT(tail != NULL);
+    TEST_ASSERT(strstr(tail, "<think></think>") == NULL);
+    TEST_ASSERT(strstr(tail, "<｜Assistant｜></think>done") != NULL);
+    free(tail);
+
+    free(msgs.v[1].reasoning);
+    msgs.v[1].reasoning = xstrdup("kept going");
+    tail = render_live_tool_tail(&msgs, 0, DS4_THINK_HIGH);
+    TEST_ASSERT(tail != NULL);
+    TEST_ASSERT(strstr(tail, "<think>kept going</think>done") != NULL);
+    free(tail);
+    chat_msgs_free(&msgs);
+}
+
 static void test_render_chat_prompt_text_renders_tools_before_system(void) {
     /* The tool-schema block must sit at the head of the system region so the
      * client's system content stays at the tail, right before <｜User｜>.
@@ -25307,6 +25413,9 @@ static void ds4_server_unit_tests_run(void) {
     test_render_non_thinking_prompt_closes_think();
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();
+    test_render_tools_missing_reasoning_closes_think_only();
+    test_render_preserves_latest_toolless_assistant_reasoning();
+    test_render_live_tool_tail_truthy_reasoning_only();
     test_render_chat_prompt_text_renders_tools_before_system();
     test_tool_schema_order_from_anthropic_schema();
     test_tool_schema_order_from_openai_tools();
