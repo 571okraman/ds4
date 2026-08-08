@@ -545,6 +545,27 @@ static bool kv_cache_reason_is_anchor(uint8_t reason) {
            reason == DS4_KVSTORE_REASON_BANK_CHECKPOINT;
 }
 
+/* Configured zero-hit TTL (seconds).  Default 12h; 0 disables the tier.  Not
+ * in the public header: callers read it through the accessor below. */
+static uint64_t kv_zero_hit_ttl_seconds = DS4_KVSTORE_ZERO_HIT_TTL_DEFAULT_S;
+
+uint64_t ds4_kvstore_zero_hit_ttl_base(void) {
+    return kv_zero_hit_ttl_seconds;
+}
+
+void ds4_kvstore_reload_zero_hit_ttl_from_env(void) {
+    /* Unset -> the 12h default.  "0", a negative value, or garbage (atoi -> 0)
+     * all disable the tier: a misconfigured knob must not silently expire
+     * anchors on an aggressive schedule. */
+    const char *ttl = getenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS");
+    if (ttl && ttl[0]) {
+        const int h = atoi(ttl);
+        kv_zero_hit_ttl_seconds = h > 0 ? (uint64_t)h * 3600ull : 0ull;
+    } else {
+        kv_zero_hit_ttl_seconds = DS4_KVSTORE_ZERO_HIT_TTL_DEFAULT_S;
+    }
+}
+
 double ds4_kvstore_entry_eviction_score(
         const ds4_kvstore_entry *e,
         const ds4_tokens *live,
@@ -561,6 +582,15 @@ double ds4_kvstore_entry_eviction_score(
         effective_hits *= exp2(-elapsed / (double)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS);
         if (effective_hits < KV_CACHE_MIN_EFFECTIVE_HITS) effective_hits = 0.0;
     }
+    /* Zero-hit TTL: a record that has never once been restored and is older
+     * than the TTL scores 0 BEFORE the anchor bonus applies.  Anchor reasons
+     * (bank-evict above all) multiply the score hard enough that a bank anchor
+     * nobody ever comes back for would otherwise hold disk forever and starve
+     * the records that are actually being reused. */
+    if (e->hits == 0 && kv_zero_hit_ttl_seconds > 0 && e->created_at > 0 &&
+        now > e->created_at &&
+        (now - e->created_at) >= kv_zero_hit_ttl_seconds)
+        return 0.0;
     double score = (effective_hits + 1.0) *
                    (double)e->tokens / (double)e->file_size;
     if (kv_cache_reason_is_anchor(e->reason))
@@ -604,12 +634,14 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
         ds4_kvstore_entry e = kc->entry[victim];
         if (unlink(e.path) == 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
+                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s age=%llus",
                     kv_log_name(kc),
                     e.tokens,
                     e.hits,
                     (double)e.file_size / (1024.0 * 1024.0),
-                    e.path ? e.path : "?");
+                    e.path ? e.path : "?",
+                    e.created_at > 0 && now > e.created_at
+                        ? (unsigned long long)(now - e.created_at) : 0ull);
             if (total >= e.file_size) total -= e.file_size;
             else total = 0;
         } else {
@@ -642,6 +674,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     kc->dir = kv_xstrdup(dir);
     if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
     kc->budget_bytes = budget_mb * 1024ull * 1024ull;
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
     kc->reject_different_quant = reject_different_quant;
     kc->opt = opt;
     ds4_kvstore_evict(kc, NULL, 0, NULL);

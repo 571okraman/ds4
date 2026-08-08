@@ -11,6 +11,9 @@
 #define DS4_KVSTORE_FIXED_HEADER 48u
 #define DS4_KVSTORE_DEFAULT_MB 4096
 #define DS4_KVSTORE_HIT_HALF_LIFE_SECONDS (6ull * 60ull * 60ull)
+/* Default zero-hit TTL (seconds); the configured value lives in ds4_kvstore.c
+ * and is overridden by DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS. */
+#define DS4_KVSTORE_ZERO_HIT_TTL_DEFAULT_S (12ull * 60ull * 60ull)
 
 #define DS4_KVSTORE_EXT_TOOL_MAP          (1u << 0)
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
@@ -166,6 +169,10 @@ double ds4_kvstore_entry_eviction_score(const ds4_kvstore_entry *e,
                                         const ds4_tokens *live,
                                         uint64_t now,
                                         const ds4_kvstore_eviction_context *incoming);
+/* Configured zero-hit TTL base (seconds); 0 = the tier is disabled. */
+uint64_t ds4_kvstore_zero_hit_ttl_base(void);
+/* Re-read DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS (also called from open). */
+void ds4_kvstore_reload_zero_hit_ttl_from_env(void);
 void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        uint64_t extra_bytes,
                        const ds4_kvstore_eviction_context *incoming);
