@@ -74,6 +74,17 @@ int ds4_gpu_end_commands(void);
 int ds4_gpu_synchronize(void);
 int ds4_gpu_stream_synchronize(void);   /* task #22 diag: legacy-stream-only sync */
 
+/* CUDA sticky-poison diagnostics (Metal / CPU: always clean).  After the first
+ * illegal-memory / launch-failure class error, further CUDA calls typically
+ * fail with the same sticky status until the process restarts.  These let
+ * higher layers attribute the resulting fallback/alloc noise to the FIRST
+ * fault instead of reading every later failure as a new root cause.  Does NOT
+ * refuse requests -- callers decide policy. */
+int         ds4_gpu_device_poisoned(void);     /* 1 once sticky poison is seen */
+const char *ds4_gpu_poison_first_what(void);   /* cuda_ok "what" of the first fault */
+const char *ds4_gpu_poison_first_err(void);    /* cudaGetErrorString of the first */
+unsigned    ds4_gpu_poison_suppressed(void);   /* sticky failures after FIRST */
+
 /* STAGE_PROF_LITE (env DS4_CUDA_STAGE_PROF_LITE): lazy-event GPU-span
  * measurement of whole forward stages, bracketed from ds4.c at the
  * CONT_PROFILE host-bracket points.  Same discipline as MOE_PROF_LITE

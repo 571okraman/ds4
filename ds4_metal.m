@@ -4840,6 +4840,12 @@ int ds4_gpu_stream_synchronize(void) {
     return ds4_gpu_synchronize();
 }
 
+/* CUDA sticky-poison diagnostics -- Metal has no sticky illegal-address class. */
+int ds4_gpu_device_poisoned(void) { return 0; }
+const char *ds4_gpu_poison_first_what(void) { return ""; }
+const char *ds4_gpu_poison_first_err(void) { return ""; }
+unsigned ds4_gpu_poison_suppressed(void) { return 0u; }
+
 /* STAGE_PROF_LITE is a CUDA-event instrument; no Metal counterpart. */
 uint32_t ds4_gpu_stage_prof_begin(uint32_t stage) {
     (void)stage;
