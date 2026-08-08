@@ -16354,9 +16354,21 @@ static void generate_continuous_jobs(server *s, job *first) {
 
     if (rc != 0) {
         ds4_metric_add(&ds4_metrics_get()->cont_batch_failures, 1);
-        server_log(DS4_LOG_WARNING,
-                   "ds4-server: continuous batch failed (%s); served=%d fallback=%d",
-                   err[0] ? err : "error", cs.served, fallback);
+#ifndef DS4_NO_GPU
+        /* Name the FIRST sticky device fault so a poisoned device is not read
+         * as a fresh logic failure on every subsequent batch. */
+        if (ds4_gpu_device_poisoned())
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: continuous batch failed (%s); served=%d fallback=%d "
+                       "cuda_poison=1 first=%s/%s sticky=%u",
+                       err[0] ? err : "error", cs.served, fallback,
+                       ds4_gpu_poison_first_what(), ds4_gpu_poison_first_err(),
+                       ds4_gpu_poison_suppressed());
+        else
+#endif
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: continuous batch failed (%s); served=%d fallback=%d",
+                       err[0] ? err : "error", cs.served, fallback);
     }
     else
         server_log(DS4_LOG_GENERATION,
