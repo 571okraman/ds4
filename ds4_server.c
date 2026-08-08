@@ -21767,7 +21767,10 @@ static void test_kv_stub_file(const char *dir, const char *sha,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
-    kv_fill_header(h, 2, reason, 0, tokens, hits, 32768, 100, last_used, payload_bytes);
+    /* created_at follows last_used so the zero-hit TTL does not treat every
+     * fixture as ancient and collapse its eviction score to 0. */
+    kv_fill_header(h, 2, reason, 0, tokens, hits, 32768, last_used, last_used,
+                   payload_bytes);
     uint8_t text_len[4] = {0};
     TEST_ASSERT(fwrite(h, 1, sizeof(h), fp) == sizeof(h));
     TEST_ASSERT(fwrite(text_len, 1, sizeof(text_len), fp) == sizeof(text_len));
@@ -21795,8 +21798,9 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
+    const uint64_t stamp = (uint64_t)time(NULL);
     ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
-                            32768, 100, 100, payload_bytes);
+                            32768, stamp, stamp, payload_bytes);
     uint8_t text_len[4];
     le_put32(text_len, (uint32_t)strlen(text));
     TEST_ASSERT(fwrite(h, 1, sizeof(h), fp) == sizeof(h));
@@ -22761,6 +22765,72 @@ static void test_disk_restore_identity_pin_resolve(void) {
         free(kv.entry[i].path);
     }
     free(kv.entry);
+}
+
+static void test_zero_hit_ttl_eviction_score(void) {
+    unsetenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS");
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
+    TEST_ASSERT(ds4_kvstore_zero_hit_ttl_base() ==
+                DS4_KVSTORE_ZERO_HIT_TTL_DEFAULT_S);
+
+    const uint64_t ttl = ds4_kvstore_zero_hit_ttl_base();
+    const uint64_t created = 1000;
+    const uint64_t now_expired = created + ttl + 1;
+    const uint64_t now_fresh = created + ttl / 2;
+
+    ds4_kvstore_entry zero_hit = {0};
+    zero_hit.tokens = 2048;
+    zero_hit.hits = 0;
+    zero_hit.file_size = 4096;
+    zero_hit.created_at = created;
+    zero_hit.last_used = created;
+    zero_hit.reason = DS4_KVSTORE_REASON_BANK_EVICT;   /* anchor-boosted */
+
+    /* Past the TTL the anchor bonus no longer saves it. */
+    TEST_ASSERT(ds4_kvstore_entry_eviction_score(&zero_hit, NULL,
+                                                 now_expired, NULL) == 0.0);
+    /* Inside the TTL it keeps its anchor score. */
+    TEST_ASSERT(ds4_kvstore_entry_eviction_score(&zero_hit, NULL,
+                                                 now_fresh, NULL) > 0.0);
+
+    /* A record with hits is never expired by age alone. */
+    ds4_kvstore_entry hit_bearing = zero_hit;
+    hit_bearing.hits = 3;
+    hit_bearing.last_used = now_expired;      /* recent use: no decay wipe */
+    TEST_ASSERT(ds4_kvstore_entry_eviction_score(&hit_bearing, NULL,
+                                                 now_expired, NULL) > 0.0);
+
+    /* TTL 0 disables the tier entirely. */
+    setenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS", "0", 1);
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
+    TEST_ASSERT(ds4_kvstore_zero_hit_ttl_base() == 0);
+    TEST_ASSERT(ds4_kvstore_entry_eviction_score(&zero_hit, NULL,
+                                                 now_expired, NULL) > 0.0);
+
+    unsetenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS");
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
+}
+
+static void test_zero_hit_ttl_env_parsing(void) {
+    unsetenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS");
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
+    TEST_ASSERT(ds4_kvstore_zero_hit_ttl_base() == 12ull * 3600ull);
+
+    setenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS", "24", 1);
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
+    TEST_ASSERT(ds4_kvstore_zero_hit_ttl_base() == 24ull * 3600ull);
+
+    /* 0, negative, and garbage all fail safe to "disabled" rather than to an
+     * aggressive TTL that would expire anchors nobody asked to expire. */
+    const char *off[] = { "0", "-3", "xyz" };
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        setenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS", off[i], 1);
+        ds4_kvstore_reload_zero_hit_ttl_from_env();
+        TEST_ASSERT(ds4_kvstore_zero_hit_ttl_base() == 0);
+    }
+
+    unsetenv("DS4_SERVER_DISK_ZERO_HIT_TTL_HOURS");
+    ds4_kvstore_reload_zero_hit_ttl_from_env();
 }
 
 
@@ -25212,6 +25282,8 @@ static void ds4_server_unit_tests_run(void) {
     test_disk_restore_persist_before_overwrite_gate();
     test_disk_restore_deep_victim_not_pin_blocked();
     test_disk_restore_identity_pin_resolve();
+    test_zero_hit_ttl_eviction_score();
+    test_zero_hit_ttl_env_parsing();
     test_request_defaults_use_min_p_filtering();
     test_reasoning_effort_mapping();
     test_api_thinking_controls_parse();
