@@ -8614,8 +8614,11 @@ struct server {
     /* KV capacity (v0.2 ws4): plain-LRU eviction is depth-split -- a record
      * with committed tokens >= warm_pin_min ("deep": an orchestrator trunk
      * that would take tens of minutes to re-prefill) is only the cold-admit
-     * victim when every candidate is deep.  0 disables the tier. */
+     * victim when every candidate is deep.  0 disables the tier.
+     * warm_pin_min also gates fork-by-copy OOM (deep trunks continue in place).
+     * Disk write / restore eligibility uses disk_persist_min (lower default). */
     int  warm_pin_min;
+    int  disk_persist_min;       /* decoupled from warm_pin_min: disk write/restore floor */
     job *head;
     job *tail;
     bool stopping;
@@ -10660,8 +10663,8 @@ static void kv_cache_store_current(server *s, const char *reason) {
 }
 
 /* v0.3 durable pinned banks: persist one cont bank's state to the disk KV
- * store before its warm record is destroyed (reason "bank-evict", pin tier
- * only: min_committed = warm_pin_min) or at shutdown (reason
+ * store before its warm record is destroyed (reason "bank-evict", typically
+ * min_committed = disk_persist_min) or at shutdown (reason
  * "bank-shutdown", min_committed = 1: every valid record).  min_committed
  * <= 0 disables the call site's tier.  The record's rendered text is the
  * store key, so a later request byte-prefix-matches it exactly like a live
@@ -14947,7 +14950,7 @@ static uint32_t serial_reclaim_rank(server *s, uint32_t *out) {
 }
 
 /* v0.3 durable banks: victim pick for a DISK-tier restore.  Prefer a
- * NO-VALUE or superseded bank; a DEEP disk record (>= warm_pin_min tokens)
+ * NO-VALUE or superseded bank; a disk record at or past disk_persist_min
  * may also displace a SHALLOW live record -- mirroring the depth-split evict
  * tiers, and never a pin-tier record -- so bank churn cannot permanently
  * lock deep trunks out of the disk tier.  (Factored out of cont_warm_pick
@@ -14955,8 +14958,8 @@ static uint32_t serial_reclaim_rank(server *s, uint32_t *out) {
 static int cont_disk_victim_pick(server *s, const bool *occ,
                                  uint32_t rec_tokens) {
     int rb = warm_victim_pick(s, occ, -1, false);
-    if (rb < 0 && s->warm_pin_min > 0 &&
-        rec_tokens >= (uint32_t)s->warm_pin_min) {
+    if (rb < 0 && s->disk_persist_min > 0 &&
+        rec_tokens >= (uint32_t)s->disk_persist_min) {
         rb = warm_victim_pick(s, occ, -1, true);
         if (rb >= 0) {
             const int vc = ds4_batch_ctx_bank_committed(s->batch_ctx, rb, NULL);
@@ -15048,10 +15051,10 @@ static bool cont_warm_pick(server *s, cont_sched *cs, job *j, ds4_cont_request *
     }
     /* v0.3 durable pinned banks: no live record prefixes this request --
      * try the disk tier before falling to partial/cold.  Restores prefer a
-     * NO-VALUE or superseded bank; a DEEP disk record (>= warm_pin_min
-     * tokens) may also displace a SHALLOW live record -- mirroring the
-     * depth-split evict tiers, and never a pin-tier record -- so bank
-     * churn cannot permanently lock deep trunks out of the disk tier.
+     * NO-VALUE or superseded bank; a disk record at or past
+     * disk_persist_min may also displace a SHALLOW live record -- mirroring
+     * the depth-split evict tiers -- so bank churn cannot permanently lock
+     * deep trunks out of the disk tier.
      * The restored text becomes the bank's warm record, so the normal
      * placement below and the engine's frontier validation treat it
      * exactly like a live retirement. */
@@ -15145,8 +15148,8 @@ full_commit:
                     req->place_bank = ft + 1;
                     req->fork_bank  = best + 1;
                     /* v0.3 durable banks: the fork target's foreign record is
-                     * being destroyed -- persist the pin tier to disk first. */
-                    kv_cache_store_bank(s, ft, "bank-evict", s->warm_pin_min);
+                     * being destroyed -- persist at disk_persist_min first. */
+                    kv_cache_store_bank(s, ft, "bank-evict", s->disk_persist_min);
                     warm_rec_invalidate(s, ft);      /* target being overwritten */
                     /* v0.5.1 inc3b: dst holds a copy of the trunk, so the
                      * trunk's disk coverage prefixes dst's history too. */
@@ -15268,7 +15271,7 @@ warm_full_skipped:
                     req->place_bank = ft + 1;
                     /* v0.3 durable banks: foreign record destroyed (see the
                      * full-match fork above). */
-                    kv_cache_store_bank(s, ft, "bank-evict", s->warm_pin_min);
+                    kv_cache_store_bank(s, ft, "bank-evict", s->disk_persist_min);
                     warm_rec_invalidate(s, ft);      /* target being overwritten */
                     /* v0.5.1 inc3b: dst = trunk cut at `cut`; the trunk's
                      * disk coverage prefixes dst only up to the cut. */
@@ -15286,7 +15289,7 @@ warm_full_skipped:
                      * destroyed by the truncate -- persist the full trunk
                      * first (this is exactly the deep-cut case, since the
                      * pin rule forces ft = -1 past warm_pin_min). */
-                    kv_cache_store_bank(s, pb, "bank-evict", s->warm_pin_min);
+                    kv_cache_store_bank(s, pb, "bank-evict", s->disk_persist_min);
                     warm_rec_invalidate(s, pb);
                     /* v0.5.1 inc3b: disk coverage past the cut no longer
                      * prefixes this bank's post-truncate history. */
@@ -15319,7 +15322,7 @@ warm_partial_skipped:
                        target, tc);
         req->place_bank = target + 1;                /* directed COLD admit */
         /* v0.3 durable banks: cold-admit victim destroyed. */
-        kv_cache_store_bank(s, target, "bank-evict", s->warm_pin_min);
+        kv_cache_store_bank(s, target, "bank-evict", s->disk_persist_min);
         warm_rec_invalidate(s, target);
         /* v0.5.1 inc3b: a fresh conversation takes the bank -- the old
          * lineage's disk coverage means nothing to it. */
@@ -19716,11 +19719,18 @@ int main(int argc, char **argv) {
                         const char *pm = getenv("DS4_SERVER_FORK_PARTIAL_MIN");
                         s.warm_partial_min = (pm && pm[0]) ? atoi(pm) : 192;
                         /* v0.2 ws4: deep-record pin threshold for cold-admit
-                         * eviction (tokens; 0 disables).  Default 65536 ~ the
-                         * depth where re-prefill cost crosses into minutes. */
+                         * eviction / fork-by-copy OOM (tokens; 0 disables).
+                         * Default 65536 ~ the depth where re-prefill cost
+                         * crosses into minutes. */
                         const char *pn = getenv("DS4_SERVER_PIN_MIN_TOKENS");
                         s.warm_pin_min = (pn && pn[0]) ? atoi(pn) : 65536;
                         if (s.warm_pin_min < 0) s.warm_pin_min = 0;
+                        /* Decoupled disk persist threshold: write banks to disk
+                         * at this token depth, independent of the fork OOM guard.
+                         * Default 10000 so 10k-65k agent harnesses persist. */
+                        const char *dpm = getenv("DS4_SERVER_DISK_PERSIST_MIN");
+                        s.disk_persist_min = (dpm && dpm[0]) ? atoi(dpm) : 10000;
+                        if (s.disk_persist_min < 0) s.disk_persist_min = 0;
                         /* The engine's replay base aligns down to the largest
                          * compress ratio (128 on Flash) -- cuts below align+4
                          * degrade to cold, so don't bother issuing them. */
@@ -19733,12 +19743,13 @@ int main(int argc, char **argv) {
                         s.warm_checkpoint = !(bc && bc[0] == '0' && bc[1] == '\0');
                     }
                     server_log(DS4_LOG_DEFAULT,
-                               "ds4-server: persistent batch ctx ready (max_seq=%d max_tokens=%d ctx=%d raw_ring=%d prefill_chunk=%u seq_cap=%d admit_band=%u)%s",
+                               "ds4-server: persistent batch ctx ready (max_seq=%d max_tokens=%d ctx=%d raw_ring=%d prefill_chunk=%u seq_cap=%d admit_band=%u pin_min=%d disk_persist_min=%d)%s",
                                got_seq, cmaxtok, cfg.ctx_size,
                                ds4_batch_ctx_raw_cap(s.batch_ctx),
                                ds4_cont_prefill_chunk_tokens(),
                                ds4_batch_ctx_seq_cap(s.batch_ctx),
                                ds4_cont_admit_band_x1024(),
+                               s.warm_pin_min, s.disk_persist_min,
                                got_seq < cmax ? " [reduced from requested to fit memory]" : "");
                     made = true;
                     break;
