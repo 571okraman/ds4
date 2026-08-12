@@ -10683,6 +10683,20 @@ static bool metal_graph_alloc_raw_cap(
                     g->batch_routed_gate && g->batch_routed_up &&
                     g->batch_routed_mid && g->batch_routed_down &&
                     g->batch_routed_out;
+    if (ok) {
+        /* Same class as emit-scratch D1: predecode scratch is process-
+         * global and grow-invalidates every captured graph.  Size it to
+         * this graph's comp_cap at alloc (batch ctx = 240k cap) so a
+         * later 98k decode cannot resize. */
+        ds4_cuda_fp8_predecode_presize(
+            (uint64_t)g->comp_cap * (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
+        /* f16 gemm activations in cuda_tmp scale with n_tok * (n_hc*n_embd)
+         * * 2 B.  48 MiB only covered a 512-token live chunk; a 2k/8k
+         * smoke prefill grew it and wiped captured graphs. */
+        ds4_cuda_tmp_presize((uint64_t)g->prefill_cap *
+                             (uint64_t)DS4_N_HC * (uint64_t)DS4_N_EMBD *
+                             sizeof(uint16_t));
+    }
     if (!ok) metal_graph_free(g);
     return ok;
 }
@@ -11047,19 +11061,41 @@ static bool metal_graph_cache_ensure_rows(const ds4_gpu_tensor *cache,
     return false;
 }
 
+/* Session-stable high-water for the fp8/fp4 emit scratches: max per-layer
+ * compressed-row cap (equals g->comp_cap, which is ctx/min_ratio+2).
+ * Persist/restore and prefill expand into this buffer at live n_comp;
+ * sizing to the cap on first alloc is the cuda_tmp-48MiB analog -- a later
+ * grow would cudaFree a pointer baked into every captured cont exec and
+ * invalidate the whole table (98k ×3: 539 graphs, then a false quench). */
+static uint64_t metal_graph_emit_scratch_cap_rows(const ds4_gpu_graph *g) {
+    uint64_t cap = (g && g->comp_cap) ? (uint64_t)g->comp_cap : 1u;
+    if (!g) return cap;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if ((uint64_t)g->layer_comp_cap[il] > cap)
+            cap = (uint64_t)g->layer_comp_cap[il];
+    }
+    return cap ? cap : 1u;
+}
+
 /* P2 Inc2b (fp8-primary): grow-only F32 working buffer for eager emits +
  * dequant staging.  Returns the cached tensor sized for at least `rows`
- * DS4_N_HEAD_DIM-wide rows.  Growth drains the device, drops captured
- * graphs (C1: the emit tail bakes the pointer into cont execs), then
- * frees the old buffer -- see the comments at the growth site. */
+ * DS4_N_HEAD_DIM-wide rows.  First alloc jumps to the session cap so a
+ * later persist/prefill cannot grow-and-invalidate.  Growth (only if the
+ * cap was wrong) still drains the device, drops captured graphs, then
+ * frees the old buffer. */
 static ds4_gpu_tensor *metal_graph_comp_emit_scratch(ds4_gpu_graph *g, uint64_t rows) {
     const uint64_t need = rows ? rows : 1u;
     if (g->comp_emit_scratch && g->comp_emit_scratch_rows >= need)
         return g->comp_emit_scratch;
-    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(need * DS4_N_HEAD_DIM * sizeof(float));
+    uint64_t alloc_rows = need;
+    if (!g->comp_emit_scratch) {
+        const uint64_t cap = metal_graph_emit_scratch_cap_rows(g);
+        if (cap > alloc_rows) alloc_rows = cap;
+    }
+    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(alloc_rows * DS4_N_HEAD_DIM * sizeof(float));
     if (!nt) {
         fprintf(stderr, "ds4: fp8-primary emit scratch alloc failed (%llu rows)\n",
-                (unsigned long long)need);
+                (unsigned long long)alloc_rows);
         return NULL;
     }
     if (g->comp_emit_scratch) {
@@ -11078,9 +11114,13 @@ static ds4_gpu_tensor *metal_graph_comp_emit_scratch(ds4_gpu_graph *g, uint64_t 
          * the scratch pointer, so the next sighting rekeys + recaptures. */
         ds4_gpu_invalidate_captured_graphs("comp emit scratch grow");
         ds4_gpu_tensor_free(g->comp_emit_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp8 emit scratch pre-sized to %llu rows (%.2f MiB)\n",
+                (unsigned long long)alloc_rows,
+                (double)alloc_rows * (double)DS4_N_HEAD_DIM * sizeof(float) / (1024.0 * 1024.0));
     }
     g->comp_emit_scratch = nt;
-    g->comp_emit_scratch_rows = need;
+    g->comp_emit_scratch_rows = alloc_rows;
     return nt;
 }
 
@@ -11094,10 +11134,15 @@ static ds4_gpu_tensor *metal_graph_index_emit_scratch(ds4_gpu_graph *g, uint64_t
     const uint64_t need = rows ? rows : 1u;
     if (g->index_emit_scratch && g->index_emit_scratch_rows >= need)
         return g->index_emit_scratch;
-    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(need * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    uint64_t alloc_rows = need;
+    if (!g->index_emit_scratch) {
+        const uint64_t cap = metal_graph_emit_scratch_cap_rows(g);
+        if (cap > alloc_rows) alloc_rows = cap;
+    }
+    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(alloc_rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
     if (!nt) {
         fprintf(stderr, "ds4: fp4-primary index emit scratch alloc failed (%llu rows)\n",
-                (unsigned long long)need);
+                (unsigned long long)alloc_rows);
         return NULL;
     }
     if (g->index_emit_scratch) {
@@ -11105,9 +11150,13 @@ static ds4_gpu_tensor *metal_graph_index_emit_scratch(ds4_gpu_graph *g, uint64_t
         (void)ds4_gpu_synchronize();
         ds4_gpu_invalidate_captured_graphs("index emit scratch grow");
         ds4_gpu_tensor_free(g->index_emit_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp4 index emit scratch pre-sized to %llu rows (%.2f MiB)\n",
+                (unsigned long long)alloc_rows,
+                (double)alloc_rows * (double)DS4_N_INDEXER_HEAD_DIM * sizeof(float) / (1024.0 * 1024.0));
     }
     g->index_emit_scratch = nt;
-    g->index_emit_scratch_rows = need;
+    g->index_emit_scratch_rows = alloc_rows;
     return nt;
 }
 
@@ -17166,13 +17215,12 @@ static bool metal_graph_encode_layer_attention_batch(
                                                         t) != 0;
                 ds4_gpu_stage_prof_end(sp_cupd);
                 if (g_cont_prof > 0) g_cont_lyr_cupd_s += now_sec() - cupd_t0;
-                if (ok && emit && cap_step) {
-                    /* C1: capture-safe pack -- the row-variant kernel reads the
-                     * emit row live from the per-ROW table entry (row t; C2
-                     * Inc2 -- value carries bank base + within-step ordering)
-                     * and round-trips the F32 value on the scratch row 0
-                     * (fp8-primary) or in the cache slab (F32-primary).  The
-                     * mirror pages were demand-mapped in the input phase
+                if (ok && cap_step) {
+                    /* C1: capture-safe pack -- always launched so emit-mask
+                     * stays out of the graph key.  The row-variant kernel
+                     * reads the emit row live from the per-ROW table entry
+                     * (row t; C2 Inc2) and no-ops on DS4_ROW_SCALARS_NO_EMIT.
+                     * Mirror pages were demand-mapped in the input phase
                      * (metal_graph_cont_capture_prepare), NOT here -- VMM map
                      * calls must stay outside the captured scope. */
                     ok = ds4_gpu_dsv4_fp8_kv_quantize_row_tensor(
@@ -18016,12 +18064,12 @@ static bool metal_graph_encode_layer_attention_batch(
                                                             icap_step ? g->batch_positions : NULL,
                                                             icap_step ? g->batch_seq_id : NULL,
                                                             t) != 0;
-                    if (ok && emit && icap_step) {
-                        /* C1: capture-safe QAT -- row-variant reads the emit
-                         * row live from the per-ROW table entry (row t; C2
-                         * Inc2) and hadamard-quantises the scratch row 0
-                         * (fp4-primary) or the in-slab row.  Mirror pages
-                         * demand-mapped in the input phase. */
+                    if (ok && icap_step) {
+                        /* C1: capture-safe QAT -- always launched (emit-mask
+                         * off the key).  Row-variant reads the per-ROW table
+                         * entry (row t; C2 Inc2) and no-ops on
+                         * DS4_ROW_SCALARS_NO_EMIT.  Mirror pages demand-mapped
+                         * in the input phase. */
                         ok = ds4_gpu_dsv4_indexer_qat_row_tensor(
                                 fp4_primary ? NULL : g->layer_index_comp_cache[il],
                                 DS4_N_INDEXER_HEAD_DIM, t, il, 1,
@@ -30805,8 +30853,8 @@ static double   g_cont_be_syn_s   = 0.0;
  *      emit rows (bank*comp_cap + local);
  *   3. demand-map (ensure_rows) every cache/mirror row this step's emits
  *      will write -- VMM driver calls cannot run inside a replayed graph;
- *   4. pre-warm the fp8/fp4 emit scratches so their pointers are stable
- *      before the first capture.
+ *   4. pre-warm the fp8/fp4 emit scratches to the session comp_cap so
+ *      persist/prefill cannot grow-and-invalidate captured graphs.
  * ========================================================================= */
 static int metal_graph_cont_capture_env_blocked(void) {
     static int v = -1;
@@ -30890,7 +30938,10 @@ static bool metal_graph_cont_capture_prepare(
      * (ms_seq_id[t]) at that bank's counter plus how many earlier rows of
      * the SAME bank already emitted at this layer this step -- the host
      * bakes bank base AND within-step ordering into the published value,
-     * so the captured kernels only ever dereference a table entry. */
+     * so the captured kernels only ever dereference a table entry.
+     * Non-emitting (row, layer) slots stay at DS4_ROW_SCALARS_NO_EMIT so
+     * the captured emit-tail / pack nodes are topology-stable. */
+    ds4_gpu_decode_row_scalars_reset();
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const uint32_t ratio = ds4_layer_compress_ratio(il);
         if (ratio == 0u) {
@@ -30972,8 +31023,9 @@ static bool metal_graph_cont_capture_prepare(
     }
     if (ds4_gpu_decode_layer_scalars_flush() == 0 ||
         ds4_gpu_decode_row_scalars_flush() == 0) return false;
-    /* 4. Scratch prewarm: stable pointers before the first capture (the
-     * cached fast path makes this free on every later step). */
+    /* 4. Scratch prewarm: first alloc jumps to comp_cap (see the grower)
+     * so a later persist/prefill cannot grow-and-invalidate captured
+     * graphs.  Passing 1u is enough -- the helper sizes to the cap. */
     if (!DS4_GPU_ATTN_COMP_CACHE_F16) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             if (g->layer_comp_cache_fp8[il]) {
@@ -31175,7 +31227,6 @@ static bool metal_graph_batch_eval_logits(
                 if ((((uint32_t)g->ms_positions[t] + 1u) % il_ratio) == 0u)
                     cap_emit_mask |= (1u << t);
         }
-        const bool cap_emit_il = cap_emit_mask != 0u;
         if (g->batch_capture_step) {
             struct ds4_cont_graph_key ck;
             memset(&ck, 0, sizeof(ck));
@@ -31185,17 +31236,19 @@ static bool metal_graph_batch_eval_logits(
              * bank at replay time from the device seq_id array (state lanes,
              * ckpt copies) and the per-ROW emit-row table, so ONE graph set
              * serves every bank assignment.  Only the bank-ordinal PATTERN
-             * (row-to-bank grouping shape) keys the topology. */
+             * (row-to-bank grouping shape) keys the topology.
+             * Emit vs no-emit is also OFF the key: captured bodies always
+             * include emit-tail + pack, and kernels no-op on the row-table
+             * sentinel / device pos.  cap_emit_mask still drives host
+             * counter updates after replay. */
             ck.row_bank_pattern = cap_bank_pattern;
             const bool cap_indexed = il_ratio == 4u &&
                                      cap_ncomp[il] > DS4_N_INDEXER_TOP_K;
-            ck.flags = (cap_emit_il          ? 1u  : 0u)
-                     | (cap_indexed          ? 2u  : 0u)
+            ck.flags = (cap_indexed          ? 2u  : 0u)
                      | (il_ratio != 0u       ? 4u  : 0u)
                      | (il_ratio == 4u       ? 8u  : 0u)
                      | (cap_rawstart != 0u   ? 16u : 0u)
-                     | (g->batch_rollback_capture ? 32u : 0u)
-                     | (cap_emit_mask << 8);          /* per-row emit mask */
+                     | (g->batch_rollback_capture ? 32u : 0u);
             ck.n_comp_band = cap_indexed
                 ? metal_graph_cont_capture_band(cap_ncomp[il]) : 0u;
             ck.cur_hc            = (void *)ds4_gpu_tensor_ptr(g->batch_cur_hc);
@@ -35544,6 +35597,9 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
     double   *qn_debt      = dspark_quench ? xcalloc(MS, sizeof(double)) : NULL;
     uint32_t *qn_spec_steps = dspark_quench ? xcalloc(MS, sizeof(uint32_t)) : NULL;
     uint8_t  *qn_quenched  = dspark_quench ? xcalloc(MS, sizeof(uint8_t)) : NULL;
+    uint64_t  qn_seen_captures = ds4_cuda_cont_graph_n_capture();
+    uint64_t  qn_seen_warms = ds4_cuda_cont_graph_n_warm();
+    uint64_t  qn_seen_invalidate = ds4_gpu_captured_graph_invalidate_gen();
     /* D4.5g adaptive-gate state (per bank; only the solo live bank is driven). */
     uint8_t  *ad_mode   = dspark_adapt_gate ? xcalloc(MS, sizeof(uint8_t)) : NULL;  /* 1=spec */
     uint8_t  *ad_probe  = dspark_adapt_gate ? xcalloc(MS, sizeof(uint8_t)) : NULL;  /* 1=probing !mode */
@@ -36595,6 +36651,24 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 }
             }
             if (dspark_trace || dspark_quench) {
+                const uint64_t cap_now = ds4_cuda_cont_graph_n_capture();
+                const uint64_t warm_now = ds4_cuda_cont_graph_n_warm();
+                const uint64_t inv_now = ds4_gpu_captured_graph_invalidate_gen();
+                const int qn_infra = (cap_now > qn_seen_captures) ||
+                                     (warm_now > qn_seen_warms) ||
+                                     (inv_now > qn_seen_invalidate);
+                if (dspark_quench && inv_now > qn_seen_invalidate) {
+                    for (uint32_t b = 0; b < MS; b++) {
+                        qn_yewma[b] = dspark_shadow_guard;
+                        qn_debt[b] = 0.0;
+                        qn_spec_steps[b] = 0u;
+                    }
+                    fprintf(stderr,
+                            "ds4: cont-dspark quench-grace: graph invalidation, controller reset\n");
+                }
+                qn_seen_captures = cap_now;
+                qn_seen_warms = warm_now;
+                qn_seen_invalidate = inv_now;
                 for (uint32_t b = 0; b < MS; b++) {
                     if (committed_rows[b] == 0u) continue;
                     const uint32_t pack_pos = (uint32_t)vpos[vfirst[b]];
@@ -36603,6 +36677,10 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                                        !(dspark_quench && qn_quenched[b]);
                     dspark_step_spec[b] = spec_b ? 1u : 0u;
                     if (!dspark_quench || !spec_b) continue;
+                    /* Capture/invalidate bursts are infrastructure, not
+                     * drafter yield.  Forced-quench tests still charge. */
+                    if (qn_infra && dspark_quench_force_step == UINT32_MAX)
+                        continue;
 
                     const double y = (double)committed_rows[b];
                     qn_yewma[b] = (1.0 - dspark_shadow_alpha) * qn_yewma[b] +

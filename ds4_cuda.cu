@@ -358,6 +358,7 @@ static int g_layer_dev_idx = 0;
  * &g_row_dev[row*DS4_LAYER_SCALARS_COUNT + il].{comp,index}_row and read
  * the live value at replay. */
 #define DS4_ROW_SCALARS_MAX_ROWS 8u
+#define DS4_ROW_SCALARS_NO_EMIT  0xFFFFFFFFu
 struct ds4_row_scalars {
     uint32_t comp_row;
     uint32_t index_row;
@@ -760,6 +761,10 @@ static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
      * argmax flip downstream.  Zeroing on (re)alloc makes the read-before-write
      * deterministic.  Cheap: resizes are rare (sticky high-water buffer). */
     if (ptr) (void)cudaMemset(ptr, 0, (size_t)bytes);
+    if (!g_cuda_tmp) {
+        fprintf(stderr, "ds4: cuda_tmp pre-sized to %.2f MiB (%s)\n",
+                (double)bytes / 1048576.0, what ? what : "scratch");
+    }
     g_cuda_tmp = ptr;
     g_cuda_tmp_bytes = bytes;
     return g_cuda_tmp;
@@ -1845,6 +1850,15 @@ extern "C" int ds4_gpu_decode_row_scalars_init(void) {
     }
     g_row_dev_idx = 0;
     return 1;
+}
+
+extern "C" void ds4_gpu_decode_row_scalars_reset(void) {
+    if (g_row_host[g_row_dev_idx] == NULL) return;
+    const size_t bytes = (size_t)DS4_ROW_SCALARS_MAX_ROWS *
+                         DS4_LAYER_SCALARS_COUNT * sizeof(struct ds4_row_scalars);
+    /* UINT32_MAX = no emit this (row, layer).  Capture-stable emit-tail
+     * kernels no-op on the sentinel so emit-mask can leave the graph key. */
+    memset(g_row_host[g_row_dev_idx], 0xFF, bytes);
 }
 
 extern "C" void ds4_gpu_decode_row_scalars_set(
@@ -6488,6 +6502,7 @@ __global__ static void rms_norm_weight_layer_row_kernel(
      * (per-row table), so the C1b row_delta arg is gone.  NULL = fixed
      * row 0 (scratch). */
     const uint32_t row = row_ptr_dev ? *row_ptr_dev : 0u;
+    if (row == DS4_ROW_SCALARS_NO_EMIT) return;
     float *xr = base + (uint64_t)row * n;  /* in-place: dst == src */
     float sum = 0.0f;
     for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
@@ -6915,6 +6930,7 @@ __global__ static void rope_tail_layer_row_kernel(
     const uint32_t pos0 = (uint32_t)((pos_dev ? pos_dev[row_idx]
                                               : (int32_t)scalars->pos0) + pos_offset);
     const uint32_t row  = row_ptr_dev ? *row_ptr_dev : 0u;  /* C1: NULL = fixed row 0 (scratch) */
+    if (row == DS4_ROW_SCALARS_NO_EMIT) return;
 
     float corr0 = 0.0f, corr1 = 0.0f;
     if (ext_factor != 0.0f) {
@@ -7413,6 +7429,7 @@ __global__ static void fp8_kv_quantize_row_kernel(
     uint32_t tid = threadIdx.x;
     uint32_t n_nope = head_dim - n_rot;
     const uint32_t emit_row = *row_ptr;
+    if (emit_row == DS4_ROW_SCALARS_NO_EMIT) return;
     /* Opp C Phase 1A: packed-mirror row layout (only used when both base
      * pointers are non-null):
      *   codes_row[0 .. n_nope)               -- 1-byte E4M3 codes
@@ -7552,6 +7569,7 @@ __global__ static void indexer_hadamard_fp4_row_kernel(
     uint32_t tid = threadIdx.x;
     if (head_dim != 128u || tid >= 128u) return;
     const uint32_t emit_row = *row_ptr;
+    if (emit_row == DS4_ROW_SCALARS_NO_EMIT) return;
 
     __shared__ float vals[128];
     __shared__ float absbuf[128];
@@ -9602,6 +9620,9 @@ static float *fp8_predecode_scratch_alloc(uint64_t bytes) {
         if (!ds4_capture_active()) (void)cudaDeviceSynchronize();
         ds4_cuda_invalidate_captured_graphs("fp8 predecode scratch resize");
         (void)cudaFree(g_fp8_predecode_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp8 predecode scratch pre-sized to %.2f MiB\n",
+                (double)bytes / 1048576.0);
     }
     g_fp8_predecode_scratch = ptr;
     g_fp8_predecode_scratch_bytes = bytes;
@@ -12985,6 +13006,7 @@ __global__ static void compressor_update_pool_kernel(
     uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
     const uint32_t comp_row = row_ptr_dev ? *row_ptr_dev : comp_row_inline;
+    if (comp_row == DS4_ROW_SCALARS_NO_EMIT) return;
     float *row = base + (uint64_t)comp_row * head_dim;
     uint32_t coff = ratio == 4u ? 2u : 1u;
     uint32_t width = coff * head_dim;
@@ -13028,10 +13050,15 @@ __global__ static void compressor_update_pool_kernel(
 __global__ static void compressor_shift_ratio4_kernel(float *state_kv, float *state_score, uint32_t width,
                                                       /* C2 Inc1: optional slab lane (see pool kernel). */
                                                       const int32_t * __restrict__ seq_dev,
-                                                      uint32_t row_idx) {
+                                                      uint32_t row_idx,
+                                                      /* Capture-stable emit: non-NULL pos_dev skips the
+                                                       * ring shift when this row is not a ratio-4 emit
+                                                       * ((pos+1)%4 != 0).  NULL = eager, already gated. */
+                                                      const int32_t * __restrict__ pos_dev) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t half = 4ull * width;
     if (i >= half) return;
+    if (pos_dev && (((uint32_t)pos_dev[row_idx] + 1u) & 3u) != 0u) return;
     if (seq_dev) {
         const uint64_t lane = (uint64_t)(uint32_t)seq_dev[row_idx] * 2ull * half;
         state_kv += lane;
@@ -18107,6 +18134,7 @@ extern "C" void ds4_cuda_dump_hash_flush(uint32_t pos) {
  * appears later, switch to __thread / thread_local. */
 static struct layer_graph_entry *g_layer_graph_capturing_slot = NULL;
 static uint32_t                  g_layer_graph_capturing_il   = UINT32_MAX;
+static uint64_t                  g_captured_graph_invalidate_gen = 0;
 
 /* Drop every cached captured graph (layer / dense-vec / routed-MoE).
  * Called by the sticky-scratch allocators right before they cudaFree a
@@ -18163,6 +18191,7 @@ static void ds4_cuda_invalidate_captured_graphs(const char *why) {
         n++;
     }
     if (n > 0) {
+        g_captured_graph_invalidate_gen++;
         fprintf(stderr, "ds4: invalidated %d captured graph(s): %s\n",
                 n, why ? why : "scratch resize");
     }
@@ -18196,9 +18225,10 @@ static void ds4_cuda_capture_warm_tmp_scratch(void) {
      * state consumer is the output_a cublas f16 staging buffer at one live
      * admission chunk: DS4_CONT_PREFILL_CHUNK_LIVE default 512 tokens x
      * n_head x head_dim x 2 B = 32 MiB on V4-Flash.  48 MiB covers both
-     * with margin.  Cold blocking admits (4096-token chunks) can still
-     * grow it once per high-water step; DS4_CUDA_TMP_PREALLOC_MB is the
-     * manual floor for workloads that want zero resizes ever. */
+     * with margin.  Cold blocking admits (4096-token chunks) grow past
+     * this unless graph alloc already called ds4_cuda_tmp_presize
+     * (prefill_cap * n_hc * n_embd * 2).  DS4_CUDA_TMP_PREALLOC_MB is
+     * the manual floor. */
     (void)cuda_tmp_alloc((uint64_t)48 * 1024 * 1024, "capture_warmup");
 
     /* Opp C Phase 1A staged prototype: the FP8 predecode scratch has the
@@ -18212,13 +18242,11 @@ static void ds4_cuda_capture_warm_tmp_scratch(void) {
      * eager-vs-capture divergence at n=128+ long context, with predecode
      * landing on a different attractor than the scalar in-kernel path).
      *
-     * Pre-warm to the theoretical maximum: max n_comp = comp_cap = 8194
-     * (per the existing g_decode_dev / indexer_topk_tree commentary above),
-     * head_dim = 512, sizeof(float) = 4 -> ~16 MiB.  Round to 32 MiB to
-     * leave headroom for any future config bump.  This is only paid when
-     * DS4_CUDA_FP8_KV_PREDECODE will actually be exercised; without the
-     * env flag the scratch helper is never called and the cudaMalloc is
-     * a waste, but at 32 MiB on a 96 GB device the cost is negligible. */
+     * Pre-warm is only a floor.  The real cap is
+     * ds4_cuda_fp8_predecode_presize(comp_cap * head_dim * 4) at graph
+     * alloc -- 8194 was the serial envelope, not the 240k cont cap
+     * (60002 rows ≈ 117 MiB).  32 MiB covers the 16384 band; anything
+     * deeper used to resize-and-invalidate the whole table (98k ×3). */
     (void)fp8_predecode_scratch_alloc((uint64_t)32 * 1024 * 1024);
 }
 
@@ -18405,8 +18433,9 @@ extern "C" void ds4_cuda_layer_graph_end_or_commit(uint32_t il) {
  *
  * Same warm -> capture -> replay protocol and stream discipline as the
  * serial cache above, over a SEPARATE direct-mapped table keyed by
- * struct ds4_cont_graph_key (width/emit-topology/band + baked tensor
- * bases; see ds4_gpu.h).  C2 Inc1: graphs are BANK-AGNOSTIC (state-pool
+ * struct ds4_cont_graph_key (width/band + baked tensor bases; emit
+ * topology is capture-stable via the per-row table sentinel.  See
+ * ds4_gpu.h).  C2 Inc1: graphs are BANK-AGNOSTIC (state-pool
  * lanes + rollback ckpts resolve the bank from the per-step device
  * seq_id array), so `bank` left the key.  Kept separate so the two hot
  * key populations (serial n_tok=1/2 and cont width/emit variants)
@@ -18454,8 +18483,11 @@ struct cont_graph_entry {
     uint64_t                    hits;
 };
 
-/* Hot population at steady state: 43 layers x 2 hc parities x emit/no-emit
- * x live bands ~ 350 for width-1 + ~350 for the width-5 verify variants.
+/* Hot population at steady state: 43 layers x 2 hc parities x 2 widths
+ * (plain vs DSpark verify) x live bands.  Emit vs no-emit no longer
+ * rekeys -- the captured bodies always include emit-tail + pack, and
+ * kernels no-op on DS4_ROW_SCALARS_NO_EMIT / device pos.  ~172 keys per
+ * band vs the previous ~500 (4 ratio-4 emit-masks x width-5).
  * 2048 direct-mapped slots keep the collision-eviction ping-pong risk low
  * (a collision costs a recapture cycle, not correctness). */
 #define DS4_CONT_GRAPH_CACHE_SIZE 2048u
@@ -18467,6 +18499,12 @@ static uint32_t                 g_cont_graph_capturing_il   = UINT32_MAX;
 static uint64_t g_cont_graph_n_replay  = 0;
 static uint64_t g_cont_graph_n_capture = 0;
 static uint64_t g_cont_graph_n_warm    = 0;
+/* Per-width high-water of n_comp_band already eager-warmed.  cuda_tmp /
+ * emit scratch are pre-sized (capture_warm_tmp_scratch + prepare); once
+ * a width has warmed at band B, later keys at that width with band <= B
+ * capture on first sighting instead of paying a second eager pass. */
+static uint32_t g_cont_scratch_band[DS4_ROW_SCALARS_MAX_ROWS + 1u];
+static uint8_t  g_cont_scratch_ready[DS4_ROW_SCALARS_MAX_ROWS + 1u];
 
 extern "C" int ds4_cuda_cont_graphs_enabled(void) {
     /* Default ON as of 2026-07-06 (C1 capture arc).  Gates on GB10 sm_121:
@@ -18557,9 +18595,13 @@ extern "C" int ds4_cuda_cont_graph_begin_or_replay(
         }
     }
 
-    /* Warm pass: first sighting of a key runs eagerly so lazy scratch
-     * (cuda_tmp, cublas workspace, emit scratch) reaches its high-water
-     * before anything is recorded.  Second sighting captures. */
+    /* Warm pass: first sighting of a key at a NEW (width, band) runs
+     * eagerly so any remaining lazy scratch reaches high-water before
+     * recording.  cuda_tmp is already pre-sized to 48 MiB; once this
+     * width has warmed at >= this n_comp_band, capture immediately.
+     * (The old always-warm-then-capture protocol doubled the tax on
+     * every unique key -- fatal in a 64-token window at a fresh deep
+     * band after reload.) */
     if (!slot->warmed || memcmp(&slot->key, key, sizeof(*key)) != 0) {
         if (slot->valid) {
             cudaGraphExecDestroy(slot->exec);
@@ -18568,8 +18610,21 @@ extern "C" int ds4_cuda_cont_graph_begin_or_replay(
         }
         memcpy(&slot->key, key, sizeof(*key));
         slot->warmed = 1;
-        g_cont_graph_n_warm++;
-        return -1;
+        const uint32_t w = key->width;
+        const bool scratch_ready =
+            w <= DS4_ROW_SCALARS_MAX_ROWS &&
+            g_cont_scratch_ready[w] != 0 &&
+            g_cont_scratch_band[w] >= key->n_comp_band;
+        if (!scratch_ready) {
+            if (w <= DS4_ROW_SCALARS_MAX_ROWS) {
+                g_cont_scratch_ready[w] = 1;
+                if (key->n_comp_band > g_cont_scratch_band[w])
+                    g_cont_scratch_band[w] = key->n_comp_band;
+            }
+            g_cont_graph_n_warm++;
+            return -1;
+        }
+        /* Fall through to capture on first sighting. */
     }
     if (slot->valid) {
         cudaGraphExecDestroy(slot->exec);
@@ -18663,8 +18718,30 @@ extern "C" void ds4_cuda_cont_graph_stats_maybe_print(uint32_t every) {
     }
 }
 
+extern "C" uint64_t ds4_cuda_cont_graph_n_capture(void) {
+    return g_cont_graph_n_capture;
+}
+
+extern "C" uint64_t ds4_cuda_cont_graph_n_warm(void) {
+    return g_cont_graph_n_warm;
+}
+
 extern "C" void ds4_gpu_invalidate_captured_graphs(const char *why) {
     ds4_cuda_invalidate_captured_graphs(why);
+}
+
+extern "C" uint64_t ds4_gpu_captured_graph_invalidate_gen(void) {
+    return g_captured_graph_invalidate_gen;
+}
+
+extern "C" void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
+    if (bytes == 0) return;
+    (void)fp8_predecode_scratch_alloc(bytes);
+}
+
+extern "C" void ds4_cuda_tmp_presize(uint64_t bytes) {
+    if (bytes == 0) return;
+    (void)cuda_tmp_alloc(bytes, "graph_alloc_presize");
 }
 
 /* MTP verifier Q8_0 kernel selection (formerly the "Bug 2 / Option D" gate).
@@ -21967,7 +22044,11 @@ static int cuda_compressor_update_impl(
                                                  positions, seq_id, row_idx)) {
         return 0;
     }
-    if (!emit) return 1;
+    /* Eager: host-skip the emit tail when this row is not an emit.
+     * Capture (pos_dev != NULL): always launch the tail so emit-mask
+     * stays out of the graph key; kernels no-op on the row-table
+     * sentinel / device pos. */
+    if (!emit && pos_dev == NULL) return 1;
 
     /* Step 4c C2 (P1b fix) + PC2 explicit selector: the three emit-row
      * kernels (compressor pool update + rms-norm + rope-tail) all operate
@@ -22075,7 +22156,7 @@ static int cuda_compressor_update_impl(
         uint64_t half = 4ull * width;
         compressor_shift_ratio4_kernel<<<(half + 255) / 256, 256, 0, ds4_current_stream()>>>(
                 (float *)state_kv->ptr, (float *)state_score->ptr, width,
-                seq_dev, row_idx);
+                seq_dev, row_idx, pos_dev);
         ok = cuda_ok(cudaGetLastError(), "compressor ratio4 shift launch");
     }
     return ok;

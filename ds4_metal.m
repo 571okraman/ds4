@@ -401,6 +401,7 @@ void ds4_gpu_decode_layer_scalars_cleanup(void) {}
 /* C2 Inc2: per-ROW emit-row table is CUDA-cont-capture-only.  init fails
  * (capture never engages on Metal), set is a no-op, flush is a benign 1. */
 int ds4_gpu_decode_row_scalars_init(void) { return 0; }
+void ds4_gpu_decode_row_scalars_reset(void) {}
 void ds4_gpu_decode_row_scalars_set(uint32_t row, uint32_t il,
                                     uint32_t comp_row, uint32_t index_row) {
     (void)row; (void)il; (void)comp_row; (void)index_row;
@@ -500,8 +501,28 @@ void ds4_cuda_cont_graph_stats_maybe_print(uint32_t every) {
     (void)every;
 }
 
+uint64_t ds4_cuda_cont_graph_n_capture(void) {
+    return 0;
+}
+
 void ds4_gpu_invalidate_captured_graphs(const char *why) {
     (void)why;
+}
+
+uint64_t ds4_gpu_captured_graph_invalidate_gen(void) {
+    return 0;
+}
+
+void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
+    (void)bytes;
+}
+
+void ds4_cuda_tmp_presize(uint64_t bytes) {
+    (void)bytes;
+}
+
+uint64_t ds4_cuda_cont_graph_n_warm(void) {
+    return 0;
 }
 
 /* C2 Inc1: rollback-ckpt lane copy is a cont-capture (CUDA-only) helper;

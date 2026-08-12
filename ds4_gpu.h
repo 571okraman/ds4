@@ -296,7 +296,11 @@ void  ds4_gpu_decode_layer_scalars_set(
  * The row bound mirrors the same constant in ds4_cuda.cu (which keeps
  * local decls; see the DS4_LAYER_SCALARS_COUNT precedent). */
 #define DS4_ROW_SCALARS_MAX_ROWS 8u
+/* Sentinel: this (row, layer) does not emit this step.  Capture-stable
+ * emit-tail / pack kernels read the table at replay and no-op. */
+#define DS4_ROW_SCALARS_NO_EMIT  0xFFFFFFFFu
 int   ds4_gpu_decode_row_scalars_init(void);
+void  ds4_gpu_decode_row_scalars_reset(void);
 void  ds4_gpu_decode_row_scalars_set(
         uint32_t row,
         uint32_t il,
@@ -406,14 +410,16 @@ struct ds4_cont_graph_key {
                            * ckpts resolve the bank from the device seq_id
                            * array at the baked row index).  Inc2 fills it for
                            * multi-live shapes (segment boundaries implicit). */
-    uint32_t flags;       /* bit 0: emit_this_step (any row crosses a ratio
-                           *        boundary for this layer)
+    uint32_t flags;       /* bit 0: RETIRED (emit topology is capture-stable:
+                           *        row-table sentinel + device pos; do not
+                           *        rekey on emit vs no-emit)
                            * bit 1: indexed_active (ratio4 && n_comp > top_k)
                            * bit 2: compressed_layer (ratio != 0)
                            * bit 3: ratio4
                            * bit 4: window_sliding (raw_start != 0 regime)
                            * bit 5: rollback_capture (verify step checkpoints)
-                           * bits 8..15: emit row bitmask within the batch
+                           * bits 8..15: RETIRED (was per-row emit bitmask;
+                           *        that exploded keys at ratio-4 width-5)
                            * bits 16..31: reserved */
     uint32_t n_comp_band; /* indexer grid/stride ceiling (1024/2048/4096/8192);
                            * kernels bound-check against the live substrate
@@ -435,7 +441,9 @@ struct ds4_cont_graph_key {
     void    *attn_state_score;
     void    *index_state_kv;
     void    *index_state_score;
-    void    *comp_emit_scratch;   /* sticky grow-realloc'd; grow must rekey */
+    void    *comp_emit_scratch;   /* sticky; first alloc = comp_cap so persist
+                                   * cannot grow-and-invalidate.  Grow (cap
+                                   * miss) must still rekey. */
     void    *index_emit_scratch;
     void    *positions;       /* batch_positions / batch_seq_id device arrays */
     void    *seq_id;
@@ -458,11 +466,28 @@ void ds4_cuda_cont_graph_end_or_commit(uint32_t il);
 /* One-line engagement stats (captures/replays/eager) under
  * DS4_CONT_CAPTURE_STATS=1; printed every `every` replays. */
 void ds4_cuda_cont_graph_stats_maybe_print(uint32_t every);
+/* Cont-graph capture count (process lifetime).  Quench grace uses a
+ * delta across one spec step: capture tax is not drafter yield. */
+uint64_t ds4_cuda_cont_graph_n_capture(void);
 
 /* C1: public wrapper for the captured-graph invalidation used by the
  * sticky-scratch growers that live in ds4.c (comp/index emit scratch).
  * No-op on Metal. */
 void ds4_gpu_invalidate_captured_graphs(const char *why);
+/* Bumps when invalidation actually dropped execs.  Quench resets its
+ * controller on a generation change so an infra burst cannot look like
+ * a bad drafter.  Metal returns 0. */
+uint64_t ds4_gpu_captured_graph_invalidate_gen(void);
+/* Grow-only FP8 predecode scratch.  Call at graph alloc with
+ * comp_cap * head_dim * sizeof(float) so a later deep-context decode
+ * cannot resize-and-invalidate (the 32 MiB warmup assumed n_comp<=8194).
+ * No-op on Metal. */
+void ds4_cuda_fp8_predecode_presize(uint64_t bytes);
+/* Grow-only cuda_tmp floor.  Prefill f16 gemm activations scale with
+ * prefill_cap * (n_hc*n_embd) * 2; the 48 MiB warmup only covered a
+ * 512-token live chunk and grew (invalidating graphs) on 2k/8k smoke. */
+void ds4_cuda_tmp_presize(uint64_t bytes);
+uint64_t ds4_cuda_cont_graph_n_warm(void);
 
 /* Captured-decode per-kernel hash dump (DS4_CUDA_LAYER_GRAPHS_HASH_DUMP=1).
  * Permanent, env-gated, no-op-when-off diagnostic for localizing a
