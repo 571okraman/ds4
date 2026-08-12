@@ -10690,6 +10690,12 @@ static bool metal_graph_alloc_raw_cap(
          * later 98k decode cannot resize. */
         ds4_cuda_fp8_predecode_presize(
             (uint64_t)g->comp_cap * (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
+        /* f16 gemm activations in cuda_tmp scale with n_tok * (n_hc*n_embd)
+         * * 2 B.  48 MiB only covered a 512-token live chunk; a 2k/8k
+         * smoke prefill grew it and wiped captured graphs. */
+        ds4_cuda_tmp_presize((uint64_t)g->prefill_cap *
+                             (uint64_t)DS4_N_HC * (uint64_t)DS4_N_EMBD *
+                             sizeof(uint16_t));
     }
     if (!ok) metal_graph_free(g);
     return ok;
@@ -35592,6 +35598,7 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
     uint32_t *qn_spec_steps = dspark_quench ? xcalloc(MS, sizeof(uint32_t)) : NULL;
     uint8_t  *qn_quenched  = dspark_quench ? xcalloc(MS, sizeof(uint8_t)) : NULL;
     uint64_t  qn_seen_captures = ds4_cuda_cont_graph_n_capture();
+    uint64_t  qn_seen_warms = ds4_cuda_cont_graph_n_warm();
     uint64_t  qn_seen_invalidate = ds4_gpu_captured_graph_invalidate_gen();
     /* D4.5g adaptive-gate state (per bank; only the solo live bank is driven). */
     uint8_t  *ad_mode   = dspark_adapt_gate ? xcalloc(MS, sizeof(uint8_t)) : NULL;  /* 1=spec */
@@ -36645,8 +36652,10 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
             }
             if (dspark_trace || dspark_quench) {
                 const uint64_t cap_now = ds4_cuda_cont_graph_n_capture();
+                const uint64_t warm_now = ds4_cuda_cont_graph_n_warm();
                 const uint64_t inv_now = ds4_gpu_captured_graph_invalidate_gen();
                 const int qn_infra = (cap_now > qn_seen_captures) ||
+                                     (warm_now > qn_seen_warms) ||
                                      (inv_now > qn_seen_invalidate);
                 if (dspark_quench && inv_now > qn_seen_invalidate) {
                     for (uint32_t b = 0; b < MS; b++) {
@@ -36658,6 +36667,7 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                             "ds4: cont-dspark quench-grace: graph invalidation, controller reset\n");
                 }
                 qn_seen_captures = cap_now;
+                qn_seen_warms = warm_now;
                 qn_seen_invalidate = inv_now;
                 for (uint32_t b = 0; b < MS; b++) {
                     if (committed_rows[b] == 0u) continue;

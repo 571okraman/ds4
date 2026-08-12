@@ -761,6 +761,10 @@ static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
      * argmax flip downstream.  Zeroing on (re)alloc makes the read-before-write
      * deterministic.  Cheap: resizes are rare (sticky high-water buffer). */
     if (ptr) (void)cudaMemset(ptr, 0, (size_t)bytes);
+    if (!g_cuda_tmp) {
+        fprintf(stderr, "ds4: cuda_tmp pre-sized to %.2f MiB (%s)\n",
+                (double)bytes / 1048576.0, what ? what : "scratch");
+    }
     g_cuda_tmp = ptr;
     g_cuda_tmp_bytes = bytes;
     return g_cuda_tmp;
@@ -18221,9 +18225,10 @@ static void ds4_cuda_capture_warm_tmp_scratch(void) {
      * state consumer is the output_a cublas f16 staging buffer at one live
      * admission chunk: DS4_CONT_PREFILL_CHUNK_LIVE default 512 tokens x
      * n_head x head_dim x 2 B = 32 MiB on V4-Flash.  48 MiB covers both
-     * with margin.  Cold blocking admits (4096-token chunks) can still
-     * grow it once per high-water step; DS4_CUDA_TMP_PREALLOC_MB is the
-     * manual floor for workloads that want zero resizes ever. */
+     * with margin.  Cold blocking admits (4096-token chunks) grow past
+     * this unless graph alloc already called ds4_cuda_tmp_presize
+     * (prefill_cap * n_hc * n_embd * 2).  DS4_CUDA_TMP_PREALLOC_MB is
+     * the manual floor. */
     (void)cuda_tmp_alloc((uint64_t)48 * 1024 * 1024, "capture_warmup");
 
     /* Opp C Phase 1A staged prototype: the FP8 predecode scratch has the
@@ -18717,6 +18722,10 @@ extern "C" uint64_t ds4_cuda_cont_graph_n_capture(void) {
     return g_cont_graph_n_capture;
 }
 
+extern "C" uint64_t ds4_cuda_cont_graph_n_warm(void) {
+    return g_cont_graph_n_warm;
+}
+
 extern "C" void ds4_gpu_invalidate_captured_graphs(const char *why) {
     ds4_cuda_invalidate_captured_graphs(why);
 }
@@ -18728,6 +18737,11 @@ extern "C" uint64_t ds4_gpu_captured_graph_invalidate_gen(void) {
 extern "C" void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
     if (bytes == 0) return;
     (void)fp8_predecode_scratch_alloc(bytes);
+}
+
+extern "C" void ds4_cuda_tmp_presize(uint64_t bytes) {
+    if (bytes == 0) return;
+    (void)cuda_tmp_alloc(bytes, "graph_alloc_presize");
 }
 
 /* MTP verifier Q8_0 kernel selection (formerly the "Bug 2 / Option D" gate).

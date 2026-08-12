@@ -483,6 +483,11 @@ uint64_t ds4_gpu_captured_graph_invalidate_gen(void);
  * cannot resize-and-invalidate (the 32 MiB warmup assumed n_comp<=8194).
  * No-op on Metal. */
 void ds4_cuda_fp8_predecode_presize(uint64_t bytes);
+/* Grow-only cuda_tmp floor.  Prefill f16 gemm activations scale with
+ * prefill_cap * (n_hc*n_embd) * 2; the 48 MiB warmup only covered a
+ * 512-token live chunk and grew (invalidating graphs) on 2k/8k smoke. */
+void ds4_cuda_tmp_presize(uint64_t bytes);
+uint64_t ds4_cuda_cont_graph_n_warm(void);
 
 /* Captured-decode per-kernel hash dump (DS4_CUDA_LAYER_GRAPHS_HASH_DUMP=1).
  * Permanent, env-gated, no-op-when-off diagnostic for localizing a

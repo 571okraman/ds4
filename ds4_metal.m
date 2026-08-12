@@ -517,6 +517,14 @@ void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
     (void)bytes;
 }
 
+void ds4_cuda_tmp_presize(uint64_t bytes) {
+    (void)bytes;
+}
+
+uint64_t ds4_cuda_cont_graph_n_warm(void) {
+    return 0;
+}
+
 /* C2 Inc1: rollback-ckpt lane copy is a cont-capture (CUDA-only) helper;
  * the Metal batch path never runs capture steps (enabled() == 0 above). */
 int ds4_gpu_state_lane_copy_tensor(
