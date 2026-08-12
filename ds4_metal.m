@@ -401,6 +401,7 @@ void ds4_gpu_decode_layer_scalars_cleanup(void) {}
 /* C2 Inc2: per-ROW emit-row table is CUDA-cont-capture-only.  init fails
  * (capture never engages on Metal), set is a no-op, flush is a benign 1. */
 int ds4_gpu_decode_row_scalars_init(void) { return 0; }
+void ds4_gpu_decode_row_scalars_reset(void) {}
 void ds4_gpu_decode_row_scalars_set(uint32_t row, uint32_t il,
                                     uint32_t comp_row, uint32_t index_row) {
     (void)row; (void)il; (void)comp_row; (void)index_row;

@@ -17166,13 +17166,12 @@ static bool metal_graph_encode_layer_attention_batch(
                                                         t) != 0;
                 ds4_gpu_stage_prof_end(sp_cupd);
                 if (g_cont_prof > 0) g_cont_lyr_cupd_s += now_sec() - cupd_t0;
-                if (ok && emit && cap_step) {
-                    /* C1: capture-safe pack -- the row-variant kernel reads the
-                     * emit row live from the per-ROW table entry (row t; C2
-                     * Inc2 -- value carries bank base + within-step ordering)
-                     * and round-trips the F32 value on the scratch row 0
-                     * (fp8-primary) or in the cache slab (F32-primary).  The
-                     * mirror pages were demand-mapped in the input phase
+                if (ok && cap_step) {
+                    /* C1: capture-safe pack -- always launched so emit-mask
+                     * stays out of the graph key.  The row-variant kernel
+                     * reads the emit row live from the per-ROW table entry
+                     * (row t; C2 Inc2) and no-ops on DS4_ROW_SCALARS_NO_EMIT.
+                     * Mirror pages were demand-mapped in the input phase
                      * (metal_graph_cont_capture_prepare), NOT here -- VMM map
                      * calls must stay outside the captured scope. */
                     ok = ds4_gpu_dsv4_fp8_kv_quantize_row_tensor(
@@ -18016,12 +18015,12 @@ static bool metal_graph_encode_layer_attention_batch(
                                                             icap_step ? g->batch_positions : NULL,
                                                             icap_step ? g->batch_seq_id : NULL,
                                                             t) != 0;
-                    if (ok && emit && icap_step) {
-                        /* C1: capture-safe QAT -- row-variant reads the emit
-                         * row live from the per-ROW table entry (row t; C2
-                         * Inc2) and hadamard-quantises the scratch row 0
-                         * (fp4-primary) or the in-slab row.  Mirror pages
-                         * demand-mapped in the input phase. */
+                    if (ok && icap_step) {
+                        /* C1: capture-safe QAT -- always launched (emit-mask
+                         * off the key).  Row-variant reads the per-ROW table
+                         * entry (row t; C2 Inc2) and no-ops on
+                         * DS4_ROW_SCALARS_NO_EMIT.  Mirror pages demand-mapped
+                         * in the input phase. */
                         ok = ds4_gpu_dsv4_indexer_qat_row_tensor(
                                 fp4_primary ? NULL : g->layer_index_comp_cache[il],
                                 DS4_N_INDEXER_HEAD_DIM, t, il, 1,
@@ -30890,7 +30889,10 @@ static bool metal_graph_cont_capture_prepare(
      * (ms_seq_id[t]) at that bank's counter plus how many earlier rows of
      * the SAME bank already emitted at this layer this step -- the host
      * bakes bank base AND within-step ordering into the published value,
-     * so the captured kernels only ever dereference a table entry. */
+     * so the captured kernels only ever dereference a table entry.
+     * Non-emitting (row, layer) slots stay at DS4_ROW_SCALARS_NO_EMIT so
+     * the captured emit-tail / pack nodes are topology-stable. */
+    ds4_gpu_decode_row_scalars_reset();
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const uint32_t ratio = ds4_layer_compress_ratio(il);
         if (ratio == 0u) {
@@ -31175,7 +31177,6 @@ static bool metal_graph_batch_eval_logits(
                 if ((((uint32_t)g->ms_positions[t] + 1u) % il_ratio) == 0u)
                     cap_emit_mask |= (1u << t);
         }
-        const bool cap_emit_il = cap_emit_mask != 0u;
         if (g->batch_capture_step) {
             struct ds4_cont_graph_key ck;
             memset(&ck, 0, sizeof(ck));
@@ -31185,17 +31186,19 @@ static bool metal_graph_batch_eval_logits(
              * bank at replay time from the device seq_id array (state lanes,
              * ckpt copies) and the per-ROW emit-row table, so ONE graph set
              * serves every bank assignment.  Only the bank-ordinal PATTERN
-             * (row-to-bank grouping shape) keys the topology. */
+             * (row-to-bank grouping shape) keys the topology.
+             * Emit vs no-emit is also OFF the key: captured bodies always
+             * include emit-tail + pack, and kernels no-op on the row-table
+             * sentinel / device pos.  cap_emit_mask still drives host
+             * counter updates after replay. */
             ck.row_bank_pattern = cap_bank_pattern;
             const bool cap_indexed = il_ratio == 4u &&
                                      cap_ncomp[il] > DS4_N_INDEXER_TOP_K;
-            ck.flags = (cap_emit_il          ? 1u  : 0u)
-                     | (cap_indexed          ? 2u  : 0u)
+            ck.flags = (cap_indexed          ? 2u  : 0u)
                      | (il_ratio != 0u       ? 4u  : 0u)
                      | (il_ratio == 4u       ? 8u  : 0u)
                      | (cap_rawstart != 0u   ? 16u : 0u)
-                     | (g->batch_rollback_capture ? 32u : 0u)
-                     | (cap_emit_mask << 8);          /* per-row emit mask */
+                     | (g->batch_rollback_capture ? 32u : 0u);
             ck.n_comp_band = cap_indexed
                 ? metal_graph_cont_capture_band(cap_ncomp[il]) : 0u;
             ck.cur_hc            = (void *)ds4_gpu_tensor_ptr(g->batch_cur_hc);
