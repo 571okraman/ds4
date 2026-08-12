@@ -10683,6 +10683,14 @@ static bool metal_graph_alloc_raw_cap(
                     g->batch_routed_gate && g->batch_routed_up &&
                     g->batch_routed_mid && g->batch_routed_down &&
                     g->batch_routed_out;
+    if (ok) {
+        /* Same class as emit-scratch D1: predecode scratch is process-
+         * global and grow-invalidates every captured graph.  Size it to
+         * this graph's comp_cap at alloc (batch ctx = 240k cap) so a
+         * later 98k decode cannot resize. */
+        ds4_cuda_fp8_predecode_presize(
+            (uint64_t)g->comp_cap * (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
+    }
     if (!ok) metal_graph_free(g);
     return ok;
 }
@@ -11047,19 +11055,41 @@ static bool metal_graph_cache_ensure_rows(const ds4_gpu_tensor *cache,
     return false;
 }
 
+/* Session-stable high-water for the fp8/fp4 emit scratches: max per-layer
+ * compressed-row cap (equals g->comp_cap, which is ctx/min_ratio+2).
+ * Persist/restore and prefill expand into this buffer at live n_comp;
+ * sizing to the cap on first alloc is the cuda_tmp-48MiB analog -- a later
+ * grow would cudaFree a pointer baked into every captured cont exec and
+ * invalidate the whole table (98k ×3: 539 graphs, then a false quench). */
+static uint64_t metal_graph_emit_scratch_cap_rows(const ds4_gpu_graph *g) {
+    uint64_t cap = (g && g->comp_cap) ? (uint64_t)g->comp_cap : 1u;
+    if (!g) return cap;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if ((uint64_t)g->layer_comp_cap[il] > cap)
+            cap = (uint64_t)g->layer_comp_cap[il];
+    }
+    return cap ? cap : 1u;
+}
+
 /* P2 Inc2b (fp8-primary): grow-only F32 working buffer for eager emits +
  * dequant staging.  Returns the cached tensor sized for at least `rows`
- * DS4_N_HEAD_DIM-wide rows.  Growth drains the device, drops captured
- * graphs (C1: the emit tail bakes the pointer into cont execs), then
- * frees the old buffer -- see the comments at the growth site. */
+ * DS4_N_HEAD_DIM-wide rows.  First alloc jumps to the session cap so a
+ * later persist/prefill cannot grow-and-invalidate.  Growth (only if the
+ * cap was wrong) still drains the device, drops captured graphs, then
+ * frees the old buffer. */
 static ds4_gpu_tensor *metal_graph_comp_emit_scratch(ds4_gpu_graph *g, uint64_t rows) {
     const uint64_t need = rows ? rows : 1u;
     if (g->comp_emit_scratch && g->comp_emit_scratch_rows >= need)
         return g->comp_emit_scratch;
-    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(need * DS4_N_HEAD_DIM * sizeof(float));
+    uint64_t alloc_rows = need;
+    if (!g->comp_emit_scratch) {
+        const uint64_t cap = metal_graph_emit_scratch_cap_rows(g);
+        if (cap > alloc_rows) alloc_rows = cap;
+    }
+    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(alloc_rows * DS4_N_HEAD_DIM * sizeof(float));
     if (!nt) {
         fprintf(stderr, "ds4: fp8-primary emit scratch alloc failed (%llu rows)\n",
-                (unsigned long long)need);
+                (unsigned long long)alloc_rows);
         return NULL;
     }
     if (g->comp_emit_scratch) {
@@ -11078,9 +11108,13 @@ static ds4_gpu_tensor *metal_graph_comp_emit_scratch(ds4_gpu_graph *g, uint64_t 
          * the scratch pointer, so the next sighting rekeys + recaptures. */
         ds4_gpu_invalidate_captured_graphs("comp emit scratch grow");
         ds4_gpu_tensor_free(g->comp_emit_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp8 emit scratch pre-sized to %llu rows (%.2f MiB)\n",
+                (unsigned long long)alloc_rows,
+                (double)alloc_rows * (double)DS4_N_HEAD_DIM * sizeof(float) / (1024.0 * 1024.0));
     }
     g->comp_emit_scratch = nt;
-    g->comp_emit_scratch_rows = need;
+    g->comp_emit_scratch_rows = alloc_rows;
     return nt;
 }
 
@@ -11094,10 +11128,15 @@ static ds4_gpu_tensor *metal_graph_index_emit_scratch(ds4_gpu_graph *g, uint64_t
     const uint64_t need = rows ? rows : 1u;
     if (g->index_emit_scratch && g->index_emit_scratch_rows >= need)
         return g->index_emit_scratch;
-    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(need * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    uint64_t alloc_rows = need;
+    if (!g->index_emit_scratch) {
+        const uint64_t cap = metal_graph_emit_scratch_cap_rows(g);
+        if (cap > alloc_rows) alloc_rows = cap;
+    }
+    ds4_gpu_tensor *nt = ds4_gpu_tensor_alloc(alloc_rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
     if (!nt) {
         fprintf(stderr, "ds4: fp4-primary index emit scratch alloc failed (%llu rows)\n",
-                (unsigned long long)need);
+                (unsigned long long)alloc_rows);
         return NULL;
     }
     if (g->index_emit_scratch) {
@@ -11105,9 +11144,13 @@ static ds4_gpu_tensor *metal_graph_index_emit_scratch(ds4_gpu_graph *g, uint64_t
         (void)ds4_gpu_synchronize();
         ds4_gpu_invalidate_captured_graphs("index emit scratch grow");
         ds4_gpu_tensor_free(g->index_emit_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp4 index emit scratch pre-sized to %llu rows (%.2f MiB)\n",
+                (unsigned long long)alloc_rows,
+                (double)alloc_rows * (double)DS4_N_INDEXER_HEAD_DIM * sizeof(float) / (1024.0 * 1024.0));
     }
     g->index_emit_scratch = nt;
-    g->index_emit_scratch_rows = need;
+    g->index_emit_scratch_rows = alloc_rows;
     return nt;
 }
 
@@ -30804,8 +30847,8 @@ static double   g_cont_be_syn_s   = 0.0;
  *      emit rows (bank*comp_cap + local);
  *   3. demand-map (ensure_rows) every cache/mirror row this step's emits
  *      will write -- VMM driver calls cannot run inside a replayed graph;
- *   4. pre-warm the fp8/fp4 emit scratches so their pointers are stable
- *      before the first capture.
+ *   4. pre-warm the fp8/fp4 emit scratches to the session comp_cap so
+ *      persist/prefill cannot grow-and-invalidate captured graphs.
  * ========================================================================= */
 static int metal_graph_cont_capture_env_blocked(void) {
     static int v = -1;
@@ -30974,8 +31017,9 @@ static bool metal_graph_cont_capture_prepare(
     }
     if (ds4_gpu_decode_layer_scalars_flush() == 0 ||
         ds4_gpu_decode_row_scalars_flush() == 0) return false;
-    /* 4. Scratch prewarm: stable pointers before the first capture (the
-     * cached fast path makes this free on every later step). */
+    /* 4. Scratch prewarm: first alloc jumps to comp_cap (see the grower)
+     * so a later persist/prefill cannot grow-and-invalidate captured
+     * graphs.  Passing 1u is enough -- the helper sizes to the cap. */
     if (!DS4_GPU_ATTN_COMP_CACHE_F16) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             if (g->layer_comp_cache_fp8[il]) {
@@ -35547,6 +35591,8 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
     double   *qn_debt      = dspark_quench ? xcalloc(MS, sizeof(double)) : NULL;
     uint32_t *qn_spec_steps = dspark_quench ? xcalloc(MS, sizeof(uint32_t)) : NULL;
     uint8_t  *qn_quenched  = dspark_quench ? xcalloc(MS, sizeof(uint8_t)) : NULL;
+    uint64_t  qn_seen_captures = ds4_cuda_cont_graph_n_capture();
+    uint64_t  qn_seen_invalidate = ds4_gpu_captured_graph_invalidate_gen();
     /* D4.5g adaptive-gate state (per bank; only the solo live bank is driven). */
     uint8_t  *ad_mode   = dspark_adapt_gate ? xcalloc(MS, sizeof(uint8_t)) : NULL;  /* 1=spec */
     uint8_t  *ad_probe  = dspark_adapt_gate ? xcalloc(MS, sizeof(uint8_t)) : NULL;  /* 1=probing !mode */
@@ -36598,6 +36644,21 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                 }
             }
             if (dspark_trace || dspark_quench) {
+                const uint64_t cap_now = ds4_cuda_cont_graph_n_capture();
+                const uint64_t inv_now = ds4_gpu_captured_graph_invalidate_gen();
+                const int qn_infra = (cap_now > qn_seen_captures) ||
+                                     (inv_now > qn_seen_invalidate);
+                if (dspark_quench && inv_now > qn_seen_invalidate) {
+                    for (uint32_t b = 0; b < MS; b++) {
+                        qn_yewma[b] = dspark_shadow_guard;
+                        qn_debt[b] = 0.0;
+                        qn_spec_steps[b] = 0u;
+                    }
+                    fprintf(stderr,
+                            "ds4: cont-dspark quench-grace: graph invalidation, controller reset\n");
+                }
+                qn_seen_captures = cap_now;
+                qn_seen_invalidate = inv_now;
                 for (uint32_t b = 0; b < MS; b++) {
                     if (committed_rows[b] == 0u) continue;
                     const uint32_t pack_pos = (uint32_t)vpos[vfirst[b]];
@@ -36606,6 +36667,10 @@ int ds4_engine_continuous_generate(ds4_batch_ctx *ctx,
                                        !(dspark_quench && qn_quenched[b]);
                     dspark_step_spec[b] = spec_b ? 1u : 0u;
                     if (!dspark_quench || !spec_b) continue;
+                    /* Capture/invalidate bursts are infrastructure, not
+                     * drafter yield.  Forced-quench tests still charge. */
+                    if (qn_infra && dspark_quench_force_step == UINT32_MAX)
+                        continue;
 
                     const double y = (double)committed_rows[b];
                     qn_yewma[b] = (1.0 - dspark_shadow_alpha) * qn_yewma[b] +

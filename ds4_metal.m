@@ -501,8 +501,20 @@ void ds4_cuda_cont_graph_stats_maybe_print(uint32_t every) {
     (void)every;
 }
 
+uint64_t ds4_cuda_cont_graph_n_capture(void) {
+    return 0;
+}
+
 void ds4_gpu_invalidate_captured_graphs(const char *why) {
     (void)why;
+}
+
+uint64_t ds4_gpu_captured_graph_invalidate_gen(void) {
+    return 0;
+}
+
+void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
+    (void)bytes;
 }
 
 /* C2 Inc1: rollback-ckpt lane copy is a cont-capture (CUDA-only) helper;

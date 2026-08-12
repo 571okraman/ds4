@@ -9616,6 +9616,9 @@ static float *fp8_predecode_scratch_alloc(uint64_t bytes) {
         if (!ds4_capture_active()) (void)cudaDeviceSynchronize();
         ds4_cuda_invalidate_captured_graphs("fp8 predecode scratch resize");
         (void)cudaFree(g_fp8_predecode_scratch);
+    } else {
+        fprintf(stderr, "ds4: fp8 predecode scratch pre-sized to %.2f MiB\n",
+                (double)bytes / 1048576.0);
     }
     g_fp8_predecode_scratch = ptr;
     g_fp8_predecode_scratch_bytes = bytes;
@@ -18127,6 +18130,7 @@ extern "C" void ds4_cuda_dump_hash_flush(uint32_t pos) {
  * appears later, switch to __thread / thread_local. */
 static struct layer_graph_entry *g_layer_graph_capturing_slot = NULL;
 static uint32_t                  g_layer_graph_capturing_il   = UINT32_MAX;
+static uint64_t                  g_captured_graph_invalidate_gen = 0;
 
 /* Drop every cached captured graph (layer / dense-vec / routed-MoE).
  * Called by the sticky-scratch allocators right before they cudaFree a
@@ -18183,6 +18187,7 @@ static void ds4_cuda_invalidate_captured_graphs(const char *why) {
         n++;
     }
     if (n > 0) {
+        g_captured_graph_invalidate_gen++;
         fprintf(stderr, "ds4: invalidated %d captured graph(s): %s\n",
                 n, why ? why : "scratch resize");
     }
@@ -18232,13 +18237,11 @@ static void ds4_cuda_capture_warm_tmp_scratch(void) {
      * eager-vs-capture divergence at n=128+ long context, with predecode
      * landing on a different attractor than the scalar in-kernel path).
      *
-     * Pre-warm to the theoretical maximum: max n_comp = comp_cap = 8194
-     * (per the existing g_decode_dev / indexer_topk_tree commentary above),
-     * head_dim = 512, sizeof(float) = 4 -> ~16 MiB.  Round to 32 MiB to
-     * leave headroom for any future config bump.  This is only paid when
-     * DS4_CUDA_FP8_KV_PREDECODE will actually be exercised; without the
-     * env flag the scratch helper is never called and the cudaMalloc is
-     * a waste, but at 32 MiB on a 96 GB device the cost is negligible. */
+     * Pre-warm is only a floor.  The real cap is
+     * ds4_cuda_fp8_predecode_presize(comp_cap * head_dim * 4) at graph
+     * alloc -- 8194 was the serial envelope, not the 240k cont cap
+     * (60002 rows ≈ 117 MiB).  32 MiB covers the 16384 band; anything
+     * deeper used to resize-and-invalidate the whole table (98k ×3). */
     (void)fp8_predecode_scratch_alloc((uint64_t)32 * 1024 * 1024);
 }
 
@@ -18710,8 +18713,21 @@ extern "C" void ds4_cuda_cont_graph_stats_maybe_print(uint32_t every) {
     }
 }
 
+extern "C" uint64_t ds4_cuda_cont_graph_n_capture(void) {
+    return g_cont_graph_n_capture;
+}
+
 extern "C" void ds4_gpu_invalidate_captured_graphs(const char *why) {
     ds4_cuda_invalidate_captured_graphs(why);
+}
+
+extern "C" uint64_t ds4_gpu_captured_graph_invalidate_gen(void) {
+    return g_captured_graph_invalidate_gen;
+}
+
+extern "C" void ds4_cuda_fp8_predecode_presize(uint64_t bytes) {
+    if (bytes == 0) return;
+    (void)fp8_predecode_scratch_alloc(bytes);
 }
 
 /* MTP verifier Q8_0 kernel selection (formerly the "Bug 2 / Option D" gate).
